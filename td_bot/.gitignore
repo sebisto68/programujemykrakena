@@ -1,0 +1,11 @@
+.env
+*.env
+venv/
+.venv/
+state/
+logs/
+data/
+out-bundle/
+__pycache__/
+.pytest_cache/
+STOP
