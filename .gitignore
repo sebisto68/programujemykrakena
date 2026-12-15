@@ -19,3 +19,4 @@ __pycache__/
 # snapshots / macOS metadata
 *.tgz
 ._*
+data/
