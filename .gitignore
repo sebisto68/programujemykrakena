@@ -1,0 +1,21 @@
+# secrets
+.env
+*.env
+!.env.example
+
+# runtime data
+*.sqlite
+*.sqlite3
+*.db
+*.log
+bot_status.json
+
+# python
+__pycache__/
+*.pyc
+.ruff_cache/
+.venv*/
+
+# snapshots / macOS metadata
+*.tgz
+._*
