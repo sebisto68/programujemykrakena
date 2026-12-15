@@ -3163,8 +3163,16 @@ class Trader:
             return
         
         # Get trade parameters from adaptive system
-        trade = self.adaptive.get_next_trade()
+        # fix/critical-v20 (001): request ONLY this symbol's signal. Previously
+        # get_next_trade() returned the best queued signal of ANY symbol, and the
+        # order below was placed on 'sym' in 'side' direction with the other
+        # symbol's SL/TP/notional.
+        trade = self.adaptive.get_next_trade(symbol=sym)
         if trade is None:
+            return
+        if trade.get('symbol') != sym or trade.get('side') != side:
+            logging.warning(f"⚠️ ADAPTIVE SKIP {sym}: signal mismatch "
+                            f"(trade={trade.get('symbol')} {trade.get('side')}, current={sym} {side})")
             return
         
         # Use per-symbol TP/SL
@@ -4049,11 +4057,13 @@ class Trader:
         # v1.9.3: ENHANCED - Also verify SIZE matches for existing positions
         # v2.1.3 CRITICAL FIX: Fetch ALL positions (not just self.ex.symbols filtered by blacklist!)
         exchange_positions = []
+        fetch_ok = False  # fix/critical-v20 (002)
         max_retries = 2
         for attempt in range(max_retries):
             try:
                 # Fetch ALL positions - must match adopt_positions() logic!
                 exchange_positions = self.ex.x.fetch_positions()
+                fetch_ok = exchange_positions is not None
                 break
             except ccxt.RequestTimeout:
                 if attempt < max_retries - 1:
@@ -4067,6 +4077,20 @@ class Trader:
                 logging.error(f"Reconcile fetch_positions failed: {e}")
                 exchange_positions = []
                 break
+        
+        # fix/critical-v20 (002): a FAILED fetch is not "no positions".
+        # Previously the empty list made the third pass delete every tracked
+        # position (with an estimated PnL / streak update) and the next cycle
+        # re-adopted them as orphans with fresh SL/TP and lost trailing state.
+        # Now: skip reconciliation for this cycle and keep the in-memory state.
+        if not fetch_ok:
+            self.reconcile_fetch_failures = getattr(self, 'reconcile_fetch_failures', 0) + 1
+            logging.warning(f"⚠️ RECONCILE SKIPPED: fetch_positions failed "
+                            f"({self.reconcile_fetch_failures} consecutive) - keeping {len(self.open)} tracked position(s)")
+            return
+        if getattr(self, 'reconcile_fetch_failures', 0):
+            logging.info(f"✅ Reconcile fetch recovered after {self.reconcile_fetch_failures} failed cycle(s)")
+        self.reconcile_fetch_failures = 0
         
         try:
             # Build dict of active positions by symbol from exchange
