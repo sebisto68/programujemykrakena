@@ -721,11 +721,33 @@ class SignalPriorityQueue:
         
         return True
     
-    def get_best_signal(self) -> Optional[Signal]:
+    def get_best_signal(self, symbol: Optional[str] = None) -> Optional[Signal]:
         """
         Get the best valid signal from the queue.
         Automatically removes expired signals.
+
+        fix/critical-v20 (001): if 'symbol' is given, only signals for that
+        symbol are considered and consumed; signals of other symbols stay in
+        the queue untouched. Without it, the caller (live_bot_v20
+        _try_open_adaptive) could receive another symbol's signal and place an
+        order on the wrong market with the wrong SL/TP parameters.
         """
+        if symbol is not None:
+            own = [s for s in self.queue if s.symbol == symbol]
+            if not own:
+                return None
+            # Remove ALL signals of this symbol (best one is used, the rest are
+            # superseded); keep other symbols' signals in the heap.
+            self.queue = [s for s in self.queue if s.symbol != symbol]
+            heapq.heapify(self.queue)
+            valid = [s for s in own if s.is_valid()]
+            if not valid:
+                logging.debug(f"Signal expired: {symbol}")
+                return None
+            best = max(valid, key=lambda s: s.score)
+            self.processed_signals[symbol] = time.time()
+            return best
+
         while self.queue:
             signal = heapq.heappop(self.queue)
             
@@ -1318,14 +1340,18 @@ class AdaptiveUniverseTrader:
         
         return None
     
-    def get_next_trade(self) -> Optional[Dict]:
+    def get_next_trade(self, symbol: Optional[str] = None) -> Optional[Dict]:
         """
         Get the next trade to execute from the signal queue.
         
+        Args:
+            symbol: fix/critical-v20 (001) - if given, only a signal for this
+                symbol is returned (other symbols' signals stay queued).
+
         Returns:
             Dict with trade details or None
         """
-        signal = self.signal_queue.get_best_signal()
+        signal = self.signal_queue.get_best_signal(symbol=symbol)
         
         if not signal:
             return None
