@@ -209,6 +209,11 @@ MAX_SLIPPAGE_PCT    = getenv_num("MAX_SLIPPAGE_PCT", 0.003)   # 0.3% max slippag
 # EMERGENCY SAFEGUARDS (v1.1)
 MAX_DRAWDOWN_PCT       = getenv_num("MAX_DRAWDOWN_PCT", 0.20)        # Stop at -20% from peak
 CLOSE_ALL_ON_SHUTDOWN  = getenv_bool("CLOSE_ALL_ON_SHUTDOWN", False)  # Close positions on Ctrl+C
+# fix/drawdown-trading-pnl (004): measure MAX_DRAWDOWN and the DAILY_LOSS_LIMIT basis on the
+# bot's trading PnL (after fees, incl. conversion spread + funding + unrealized), not on
+# account equity (= collateral coins ALGO/XLM/XRP revalued at market + unrealized).
+# DRAWDOWN_BASIS=equity restores the old behaviour (rollback switch, no code change).
+DRAWDOWN_BASIS         = getenv_str("DRAWDOWN_BASIS", "trading_pnl").strip().lower()
 MAX_POSITION_AGE_HOURS = getenv_num("MAX_POSITION_AGE_HOURS", 48.0)   # Force close after 48h
 MIN_EQUITY_TO_TRADE    = getenv_num("MIN_EQUITY_TO_TRADE", 50.0)      # Stop trading below $50
 # v1.9.4: Tighter spread requirement (1.0%) and lower risk (1.0%)
@@ -1379,6 +1384,112 @@ class OpenPos:
     # v2.1.10: Adoption grace period to prevent infinite re-adoption during network issues
     adoption_time: float = 0.0  # Timestamp when position was adopted (prevent immediate removal)
 
+# ========== fix/drawdown-trading-pnl (004): trading-PnL ledger ==========
+# Kraken multi-collateral ("flex") account:
+#   portfolioValue = balanceValue + totalUnrealized
+#   balanceValue   = sum(quantity_c * price_c) over collateral currencies c (ALGO, XLM, XRP, USD, ...)
+# Between two balance snapshots the change of balanceValue splits into
+#   price effect    = sum(q_prev * (p_now - p_prev))          <- collateral revaluation (NOT trading)
+#   quantity effect = sum((q_now - q_prev) * p_now)           <- fees, realized PnL, funding,
+#                                                               conversion spread, transfers
+# The ledger accumulates the quantity effect (realized trading result after costs) and adds
+# the change in unrealized PnL: trading equity = basis + realized + d(unrealized).
+# NOTE: external flows (deposits/withdrawals/transfers/conversions between collateral
+# coins) also change quantities and are therefore counted as PnL (known limitation,
+# same as the old equity-based check; no automatic adjustment).
+
+
+def flex_collateral_snapshot(balance: Any) -> Optional[Dict[str, Any]]:
+    """Extract per-currency quantity/price, balanceValue, portfolioValue and unrealized PnL
+    from a ccxt fetch_balance() result. Returns None if the flex account is unavailable."""
+    try:
+        info = balance.get("info", {}) if isinstance(balance, dict) else {}
+        accounts = info.get("accounts", {}) if isinstance(info, dict) else {}
+        flex = accounts.get("flex") if isinstance(accounts, dict) else None
+        if not isinstance(flex, dict):
+            return None
+        pv = flex.get("portfolioValue")
+        if pv is None:
+            return None
+        pv = float(pv)
+        cur = flex.get("currencies") or {}
+        qty: Dict[str, float] = {}
+        px: Dict[str, float] = {}
+        for c, d in cur.items():
+            if not isinstance(d, dict):
+                continue
+            q = float(d.get("quantity") or 0.0)
+            v = d.get("value")
+            qty[str(c).upper()] = q
+            if v is not None and abs(q) > 1e-12:
+                px[str(c).upper()] = float(v) / q
+        bv = flex.get("balanceValue")
+        if bv is None:
+            bv = sum(qty[c] * px.get(c, 0.0) for c in qty)
+        bv = float(bv)
+        upnl = flex.get("totalUnrealized")
+        upnl = float(upnl) if upnl is not None else pv - bv
+        if pv <= 0:
+            return None
+        return {"pv": pv, "bv": bv, "upnl": upnl, "qty": qty, "px": px}
+    except Exception:
+        return None
+
+
+class TradingPnlLedger:
+    """Tracks the bot's trading result after fees independently of collateral prices."""
+
+    def __init__(self) -> None:
+        self.ready = False
+        self.basis = 0.0            # portfolioValue at first valid snapshot (trading-PnL basis)
+        self.realized = 0.0         # accumulated quantity effect (fees, realized PnL, funding, spread)
+        self.start_upnl = 0.0
+        self.upnl = 0.0
+        self.prev: Optional[Dict[str, Any]] = None
+        self.peak = 0.0             # peak trading equity
+
+    @property
+    def equity(self) -> float:
+        """Trading equity = basis + realized trading PnL + change in unrealized PnL."""
+        return self.basis + self.realized + (self.upnl - self.start_upnl)
+
+    def update(self, snap: Dict[str, Any]) -> None:
+        if not self.ready:
+            self.ready = True
+            self.basis = snap["pv"]
+            self.start_upnl = snap["upnl"]
+            self.upnl = snap["upnl"]
+            self.prev = snap
+            self.peak = self.equity
+            logging.info(f"📐 TRADING-PNL drawdown basis initialized: basis=${self.basis:.2f} "
+                         f"(portfolioValue), unrealized=${self.start_upnl:.2f}, mode={DRAWDOWN_BASIS}")
+            return
+        prev = self.prev or snap
+        qty_effect = 0.0
+        px_effect = 0.0
+        for c in set(prev["qty"]) | set(snap["qty"]):
+            q0 = prev["qty"].get(c, 0.0)
+            q1 = snap["qty"].get(c, 0.0)
+            p0 = prev["px"].get(c)
+            p1 = snap["px"].get(c)
+            p_now = p1 if p1 is not None else p0
+            p_prev = p0 if p0 is not None else p1
+            if p_now is None or p_prev is None:
+                continue
+            qty_effect += (q1 - q0) * p_now
+            px_effect += q0 * (p_now - p_prev)
+        self.realized += qty_effect
+        self.upnl = snap["upnl"]
+        self.prev = snap
+        if self.equity > self.peak:
+            self.peak = self.equity
+
+    def drawdown(self) -> float:
+        if self.peak <= 0:
+            return 0.0
+        return max(0.0, (self.peak - self.equity) / self.peak)
+
+
 class Trader:
     def __init__(self, ex: Exchange):
         self.ex = ex
@@ -1416,6 +1527,9 @@ class Trader:
         # v1.6.3 FIX: Peak should be current_equity only (historical peak), NOT budget!
         # Budget increase should not trigger drawdown check on restart
         self.peak_equity = current_equity  # Track actual equity peak, not budget target
+        # fix/drawdown-trading-pnl (004): trading-PnL ledger (lazy init on first balance read)
+        self.tp_ledger = TradingPnlLedger()
+        self._tp_last_warn_ts = 0.0
         self.emergency_mode = False
         
         # Throttle warning logs (don't spam)
@@ -2191,6 +2305,12 @@ class Trader:
             return False
         
         daily_loss_limit = DAILY_LOSS_LIMIT_P * equity if equity > 0 else 0
+        # fix/drawdown-trading-pnl (004): daily loss limit as % of the trading-PnL basis
+        # (collateral revaluation must not tighten/loosen it). pnl_today itself unchanged.
+        if DRAWDOWN_BASIS != "equity":
+            _tp_basis = self._trading_pnl_basis_for_limits()
+            if _tp_basis is not None and _tp_basis > 0:
+                daily_loss_limit = DAILY_LOSS_LIMIT_P * _tp_basis
         # Only block on LOSSES (negative PnL), not profits
         if equity > 0 and self.pnl_today < -daily_loss_limit:
             logging.warning(f"DAILY_LOSS_LIMIT hit: PnL today={self.pnl_today:.2f} < -{daily_loss_limit:.2f} ({DAILY_LOSS_LIMIT_P*100:.1f}% of {equity:.2f})")
@@ -2302,6 +2422,17 @@ class Trader:
                 db_log("bot_resumed", extra={"reason": "STOP_BOT.txt file removed"})
         
         # 3. Check max drawdown (from PEAK equity, not budget!)
+        # fix/drawdown-trading-pnl (004): by default (DRAWDOWN_BASIS=trading_pnl) the drawdown is
+        # measured on trading equity (basis + trading PnL after fees + unrealized), so that
+        # price moves of collateral coins (ALGO/XLM/XRP) cannot trip or mask the limit.
+        # DRAWDOWN_BASIS=equity -> exactly the old equity-based check below.
+        if DRAWDOWN_BASIS != "equity":
+            handled = self._check_drawdown_trading_pnl()
+            if handled is not None:
+                return handled
+            # trading-PnL snapshot unavailable -> fall back to the equity check (protection stays on)
+
+        # 3. Check max drawdown (from PEAK equity, not budget!)
         equity, _ = self.ex.fetch_balance_usd()
         if equity > 0:
             # v1.4 FIX: Kraken API sometimes returns fake equity < $10 (both testnet AND live!)
@@ -2343,6 +2474,64 @@ class Trader:
                     logging.warning(f"⚠️ Current drawdown: {current_drawdown*100:.1f}% (peak ${self.peak_equity:.2f}, now ${equity:.2f})")
                     self._last_drawdown_warn_ts = now_dd
         
+        return False
+
+    # ---- fix/drawdown-trading-pnl (004) helpers ----
+    def _tp_snapshot(self) -> Optional[Dict[str, Any]]:
+        try:
+            bal = self.ex.x.fetch_balance()  # served from the per-iteration perf cache when enabled
+        except Exception as e:
+            logging.debug(f"trading-pnl: fetch_balance failed: {e}")
+            return None
+        return flex_collateral_snapshot(bal)
+
+    def _tp_update(self) -> Optional["TradingPnlLedger"]:
+        led = getattr(self, "tp_ledger", None)
+        if led is None:
+            led = self.tp_ledger = TradingPnlLedger()
+        snap = self._tp_snapshot()
+        if snap is None:
+            return None
+        # keep the old fake-balance guard: suspicious portfolioValue < $10 is ignored
+        if snap["pv"] < 10:
+            return led if led.ready else None
+        # a balance without any priced collateral currency cannot separate price from quantity
+        if not snap["px"]:
+            return led if led.ready else None
+        led.update(snap)
+        return led
+
+    def _trading_pnl_basis_for_limits(self) -> Optional[float]:
+        led = self._tp_update()
+        if led is None or not led.ready or led.basis <= 0:
+            return None
+        return led.basis
+
+    def _check_drawdown_trading_pnl(self) -> Optional[bool]:
+        """Returns True if emergency shutdown triggered, False if checked OK,
+        None if the trading-PnL snapshot is unavailable (caller falls back to equity)."""
+        led = self._tp_update()
+        if led is None or not led.ready:
+            now_w = time.time()
+            if now_w - getattr(self, "_tp_last_warn_ts", 0.0) > 300:
+                logging.warning("⚠️ TRADING-PNL drawdown: flex collateral snapshot unavailable - using equity-based drawdown check")
+                self._tp_last_warn_ts = now_w
+            return None
+        eq = led.equity
+        dd = led.drawdown()
+        if dd > MAX_DRAWDOWN_PCT and eq < led.peak:
+            logging.critical(f"🚨 MAX DRAWDOWN EXCEEDED (trading PnL): {dd*100:.1f}% > {MAX_DRAWDOWN_PCT*100:.0f}%")
+            logging.critical(f"Peak trading equity: ${led.peak:.2f}, Current: ${eq:.2f}, Loss: ${led.peak - eq:.2f} "
+                             f"(basis ${led.basis:.2f}, realized ${led.realized:.2f}, unrealized ${led.upnl:.2f})")
+            self.emergency_shutdown(f"Max drawdown {dd*100:.1f}% exceeded on trading PnL (peak ${led.peak:.2f}, now ${eq:.2f})")
+            return True
+        if dd > 0.05:
+            if not hasattr(self, '_last_drawdown_warn_ts'):
+                self._last_drawdown_warn_ts = 0.0
+            now_dd = time.time()
+            if now_dd - self._last_drawdown_warn_ts > 300:
+                logging.warning(f"⚠️ Current drawdown (trading PnL): {dd*100:.1f}% (peak ${led.peak:.2f}, now ${eq:.2f})")
+                self._last_drawdown_warn_ts = now_dd
         return False
 
     def adopt_positions(self):
