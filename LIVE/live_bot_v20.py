@@ -33,6 +33,8 @@ import threading
 import json
 import logging
 import sqlite3
+import copy
+import statistics
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -535,6 +537,188 @@ def timeout_wrapper(func, args=(), kwargs=None, timeout_sec=45, default=None):
     return result[0]
 
 
+# ---------- perf/fast-loop: per-iteration market-data cache ----------
+# Cel: skrócić iterację pętli (było ~40-67 s przy POLL_SECONDS=15). Profil: ~100 sekwencyjnych
+# wywołań API na iterację (ccxt rateLimit 600 ms/wywołanie): ten sam ticker 4x/symbol,
+# OHLCV 60 świec 2x/symbol, fetch_balance 1x/symbol. Ten proxy NIE zmienia sygnałów, ryzyka,
+# sizingu ani logiki zleceń: te same dane są tylko pobierane raz na iterację.
+PERF_CACHE_ENABLED   = getenv_bool("PERF_CACHE_ENABLED", True)
+PERF_TICKER_TTL_S    = getenv_num("PERF_TICKER_TTL_S", 10.0)
+PERF_OHLCV_TTL_S     = getenv_num("PERF_OHLCV_TTL_S", 20.0)
+PERF_BALANCE_TTL_S   = getenv_num("PERF_BALANCE_TTL_S", 10.0)
+PERF_MD_TIMEOUT_MS   = getenv_int("PERF_MD_TIMEOUT_MS", 10000)   # timeout tylko dla danych rynkowych
+PERF_STATS_EVERY     = getenv_int("PERF_STATS_EVERY", 10)        # co ile iteracji logować statystyki
+
+_MUTATING_PREFIXES = ("create_", "cancel_", "edit_", "set_leverage", "set_margin", "transfer", "withdraw", "close_")
+
+
+class CachedExchangeProxy:
+    """Wraps the ccxt instance used by Exchange/Trader (self.ex.x).
+
+    * fetch_ticker(sym)  -> one bulk fetch_tickers() per iteration, served from cache
+    * fetch_ohlcv(sym, tf, limit) -> one fetch per (sym, tf) per iteration; smaller
+      limits are sliced from the larger fetch exactly like ccxt would window them
+    * fetch_balance()    -> once per iteration (and at most PERF_BALANCE_TTL_S old)
+    * everything else (positions, open orders, my_trades, orders...) -> delegated 1:1
+    * any create_/cancel_/edit_... call invalidates the cache (fresh data after an order)
+    Calls with explicit params/since bypass the cache. Market-data calls use a shorter
+    timeout (PERF_MD_TIMEOUT_MS); private/order calls keep the original ccxt timeout.
+    """
+
+    def __init__(self, raw, md_timeout_ms: int = PERF_MD_TIMEOUT_MS,
+                 ticker_ttl: float = PERF_TICKER_TTL_S, ohlcv_ttl: float = PERF_OHLCV_TTL_S,
+                 balance_ttl: float = PERF_BALANCE_TTL_S, clock=time.time):
+        object.__setattr__(self, "_raw", raw)
+        object.__setattr__(self, "_md_timeout_ms", md_timeout_ms)
+        object.__setattr__(self, "_ticker_ttl", ticker_ttl)
+        object.__setattr__(self, "_ohlcv_ttl", ohlcv_ttl)
+        object.__setattr__(self, "_balance_ttl", balance_ttl)
+        object.__setattr__(self, "_clock", clock)
+        object.__setattr__(self, "_iter", 0)
+        object.__setattr__(self, "_tickers", None)      # (iter, ts, dict)
+        object.__setattr__(self, "_bulk_failed_iter", -1)
+        object.__setattr__(self, "_ohlcv", {})          # (sym, tf) -> (iter, ts_fetch_s, limit, bars)
+        object.__setattr__(self, "_balance", None)      # (iter, ts, dict)
+        object.__setattr__(self, "_stats", {})          # name -> [calls, seconds]
+        object.__setattr__(self, "_hits", 0)
+
+    # ----- delegation -----
+    def __getattr__(self, name):
+        attr = getattr(self._raw, name)
+        if not callable(attr):
+            return attr
+        mutating = name.startswith(_MUTATING_PREFIXES)
+
+        def _call(*a, **k):
+            if mutating:
+                self.invalidate_all()
+            try:
+                return self._timed(name, attr, *a, **k)
+            finally:
+                if mutating:
+                    self.invalidate_all()
+        return _call
+
+    def __setattr__(self, name, value):
+        setattr(self._raw, name, value)
+
+    # ----- helpers -----
+    def _timed(self, name, fn, *a, **k):
+        t0 = time.time()
+        try:
+            return fn(*a, **k)
+        finally:
+            st = self._stats.setdefault(name, [0, 0.0])
+            st[0] += 1
+            st[1] += time.time() - t0
+
+    def _md(self, name, fn, *a, **k):
+        """Market-data call with a shorter timeout (single-threaded loop => safe)."""
+        old = getattr(self._raw, "timeout", None)
+        try:
+            if self._md_timeout_ms and old is not None:
+                self._raw.timeout = min(int(old), int(self._md_timeout_ms))
+            return self._timed(name, fn, *a, **k)
+        finally:
+            if old is not None:
+                self._raw.timeout = old
+
+    def _fresh(self, entry, ttl):
+        return entry is not None and entry[0] == self._iter and (self._clock() - entry[1]) <= ttl
+
+    # ----- iteration control -----
+    def begin_iteration(self) -> Dict[str, List[float]]:
+        """Start a new loop iteration: drop cached data, return stats of the previous one."""
+        stats = dict(self._stats)
+        stats["_cache_hits"] = [self._hits, 0.0]
+        object.__setattr__(self, "_iter", self._iter + 1)
+        object.__setattr__(self, "_stats", {})
+        object.__setattr__(self, "_hits", 0)
+        self.invalidate_all()
+        return stats
+
+    def invalidate_tickers(self) -> None:
+        object.__setattr__(self, "_tickers", None)
+
+    def invalidate_all(self) -> None:
+        object.__setattr__(self, "_tickers", None)
+        object.__setattr__(self, "_balance", None)
+        object.__setattr__(self, "_ohlcv", {})
+
+    # ----- cached read-only calls -----
+    def fetch_ticker(self, symbol, params=None):
+        if params:
+            return self._md("fetch_ticker", self._raw.fetch_ticker, symbol, params)
+        if not self._fresh(self._tickers, self._ticker_ttl) and self._bulk_failed_iter != self._iter:
+            try:
+                ts = self._clock()
+                tickers = self._md("fetch_tickers", self._raw.fetch_tickers)
+                object.__setattr__(self, "_tickers", (self._iter, ts, tickers or {}))
+            except Exception as e:
+                # bulk failed -> behave exactly like before (single-symbol call) for this iteration
+                object.__setattr__(self, "_bulk_failed_iter", self._iter)
+                logging.debug(f"perf: fetch_tickers failed ({type(e).__name__}) - per-symbol fallback")
+        if self._fresh(self._tickers, self._ticker_ttl):
+            t = self._tickers[2].get(symbol)
+            if t:
+                object.__setattr__(self, "_hits", self._hits + 1)
+                return dict(t)
+        return self._md("fetch_ticker", self._raw.fetch_ticker, symbol)
+
+    def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+        if since is not None or params or not limit:
+            return self._md("fetch_ohlcv", self._raw.fetch_ohlcv, symbol, timeframe=timeframe,
+                            since=since, limit=limit, params=params or {})
+        key = (symbol, timeframe)
+        ent = self._ohlcv.get(key)
+        if ent is not None and self._fresh(ent, self._ohlcv_ttl) and ent[2] >= limit:
+            object.__setattr__(self, "_hits", self._hits + 1)
+            return self._slice(ent, timeframe, limit)
+        ts = self._clock()
+        bars = self._md("fetch_ohlcv", self._raw.fetch_ohlcv, symbol, timeframe=timeframe, limit=limit)
+        self._ohlcv[key] = (self._iter, ts, int(limit), [list(b) for b in (bars or [])])
+        return [list(b) for b in (bars or [])]
+
+    def _slice(self, ent, timeframe, limit):
+        """Same result ccxt gives for fetch_ohlcv(limit=N) at fetch time: candles in
+        [t - N*duration, t], last N of them."""
+        _, ts, cached_limit, bars = ent
+        if limit == cached_limit:
+            return [list(b) for b in bars]
+        try:
+            dur = int(self._raw.parse_timeframe(timeframe))
+        except Exception:
+            dur = 60
+        start_ms = (int(ts) - dur * int(limit)) * 1000
+        window = [b for b in bars if b and b[0] >= start_ms]
+        return [list(b) for b in window[-int(limit):]]
+
+    def fetch_balance(self, params=None):
+        if params:
+            return self._timed("fetch_balance", self._raw.fetch_balance, params)
+        if self._fresh(self._balance, self._balance_ttl):
+            object.__setattr__(self, "_hits", self._hits + 1)
+            return copy.deepcopy(self._balance[2])
+        ts = self._clock()
+        b = self._timed("fetch_balance", self._raw.fetch_balance)
+        object.__setattr__(self, "_balance", (self._iter, ts, b))
+        return copy.deepcopy(b)
+
+
+def format_api_stats(stats: Dict[str, List[float]]) -> str:
+    parts = []
+    total_calls = 0
+    total_s = 0.0
+    for name, (n, s) in sorted(stats.items(), key=lambda kv: -kv[1][1]):
+        if name.startswith("_"):
+            continue
+        total_calls += n
+        total_s += s
+        parts.append(f"{name.replace('fetch_', '')} {n}/{s:.1f}s")
+    hits = int(stats.get("_cache_hits", [0, 0])[0])
+    return f"api {total_calls} calls/{total_s:.1f}s, cache hits {hits} | " + ", ".join(parts)
+
+
 @dataclass
 class MarketRule:
     contractSize: float = 1.0
@@ -588,12 +772,28 @@ class Exchange:
                     logging.error(f"❌ CRITICAL: Exchange initialization failed after {max_init_retries} attempts!")
                     raise  # Re-raise on final failure
         
+        # perf/fast-loop: raw ccxt kept for order paths that need a guaranteed-fresh price
+        self.raw = self.x
+        if PERF_CACHE_ENABLED:
+            self.x = CachedExchangeProxy(self.raw)
+            logging.info(f"⚡ perf: market-data cache ON (ticker {PERF_TICKER_TTL_S:.0f}s, ohlcv {PERF_OHLCV_TTL_S:.0f}s, balance {PERF_BALANCE_TTL_S:.0f}s TTL, md timeout {PERF_MD_TIMEOUT_MS}ms)")
+
         self.symbols = [s for s in SYMBOLS if s in self.markets and s not in BLACKLIST_SYMBOLS]
         self.rules: Dict[str, MarketRule] = {}
         self._extract_all_rules()
         if BLACKLIST_SYMBOLS:
             logging.info(f"⛔ Blacklisted symbols: {BLACKLIST_SYMBOLS}")
         logging.info(f"Using symbols → {self.symbols}")
+
+    # ----- perf/fast-loop iteration hooks (no-ops when the cache is disabled) -----
+    def begin_iteration(self) -> Dict[str, List[float]]:
+        if isinstance(self.x, CachedExchangeProxy):
+            return self.x.begin_iteration()
+        return {}
+
+    def invalidate_tickers(self) -> None:
+        if isinstance(self.x, CachedExchangeProxy):
+            self.x.invalidate_tickers()
 
     def _extract_rule(self, sym: str) -> MarketRule:
         m = self.markets.get(sym, {})
@@ -850,8 +1050,8 @@ class Exchange:
         # ─────────────────────────────────────────────────────────────────
         for attempt in range(max_retries):
             try:
-                # Get current ticker for mid price
-                ticker = self.x.fetch_ticker(sym)
+                # Get current ticker for mid price (perf/fast-loop: always fresh, bypasses cache)
+                ticker = getattr(self, "raw", self.x).fetch_ticker(sym)
                 bid = ticker.get('bid')
                 ask = ticker.get('ask')
                 
@@ -4380,6 +4580,7 @@ def main():
     if ADOPT_EXTERNAL:
         tr.adopt_positions()
 
+    iter_durations: List[float] = []  # perf/fast-loop
     while True:
         try:
             # v2.1.3: HEARTBEAT - update timestamp so watchdog knows we're alive
@@ -4390,6 +4591,12 @@ def main():
             
             # v1.9.9: Loop start timestamp
             loop_start = time.time()
+
+            # perf/fast-loop: new iteration -> drop cached market data, keep last stats
+            try:
+                ex.begin_iteration()
+            except Exception as e:
+                logging.debug(f"perf: begin_iteration failed: {e}")
             
             # v2.1: CONNECTION HEALTH CHECK - enter degraded mode if needed
             connection_ok = tr.check_connection_health()
@@ -4438,6 +4645,12 @@ def main():
             
             # v2.1.3: Update heartbeat before manage()
             heartbeat["last_update"] = time.time()
+
+            # perf/fast-loop: manage() (SL/TP/trailing) always gets prices fetched right now
+            try:
+                ex.invalidate_tickers()
+            except Exception:
+                pass
             
             try:
                 tr.manage()
@@ -4458,6 +4671,21 @@ def main():
             
             # v1.9.9: Log if iteration took too long (potential hang)
             loop_duration = time.time() - loop_start
+
+            # perf/fast-loop: iteration timing stats (every PERF_STATS_EVERY iterations or when slow)
+            try:
+                iter_durations.append(loop_duration)
+                del iter_durations[:-100]
+                if isinstance(ex.x, CachedExchangeProxy):
+                    cur_stats = dict(ex.x._stats)
+                    cur_stats["_cache_hits"] = [ex.x._hits, 0.0]
+                else:
+                    cur_stats = {}
+                if (PERF_STATS_EVERY > 0 and tr.iteration_count % PERF_STATS_EVERY == 0) or loop_duration > 20:
+                    med = statistics.median(iter_durations)
+                    logging.info(f"⏱️ PERF iter #{tr.iteration_count}: {loop_duration:.1f}s (median last {len(iter_durations)}: {med:.1f}s) | {format_api_stats(cur_stats)}")
+            except Exception as e:
+                logging.debug(f"perf stats failed: {e}")
             if loop_duration > 30:
                 logging.warning(f"⏱️ Slow iteration: {loop_duration:.1f}s (normal ~{POLL_SECONDS}s)")
             
