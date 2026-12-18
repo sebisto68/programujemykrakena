@@ -37,6 +37,7 @@ import copy
 import statistics
 import threading
 from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_FLOOR, InvalidOperation
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List, Tuple
 
@@ -129,6 +130,7 @@ LOG_LEVEL           = getenv_str("LOG_LEVEL", "INFO")
 
 AUTO_OPEN           = getenv_bool("AUTO_OPEN", True)
 ADOPT_EXTERNAL      = getenv_bool("ADOPT_EXTERNAL_POSITIONS", True)
+REMNANT_NOTIONAL_USD = getenv_num("REMNANT_NOTIONAL_USD", 15.0)  # fix/leftover: dust threshold excluded from daily limit
 SIGNAL_MODE         = getenv_str("SIGNAL_MODE", "momentum")  # momentum|none
 
 SYMBOLS_CSV         = getenv_str("SYMBOLS", "BTC/USD:USD,ETH/USD:USD,SOL/USD:USD,XRP/USD:USD,LTC/USD:USD,DOT/USD:USD,LINK/USD:USD,ADA/USD:USD,AVAX/USD:USD,ATOM/USD:USD")
@@ -448,10 +450,21 @@ def db_transact(func):
 def round_step(value: float, step: float, force_int: bool = False) -> float:
     if step <= 0:
         return float(value)
-    if force_int:
-        return float(int(math.floor(value / step) * step))
-    prec = max(0, int(round(-math.log10(step)))) if step < 1 else 0
-    return float(f"{(math.floor(value / step) * step):.{prec}f}")
+    try:
+        d_val = Decimal(str(value))
+        d_step = Decimal(str(step))
+        if not d_val.is_finite() or not d_step.is_finite() or d_step <= 0:
+            return float(value)
+        steps = (d_val / d_step).to_integral_value(rounding=ROUND_FLOOR)
+        res = steps * d_step
+        if force_int:
+            return float(int(res))
+        return float(res)
+    except (InvalidOperation, ValueError):
+        if force_int:
+            return float(int(math.floor(value / step) * step))
+        prec = max(0, int(round(-math.log10(step)))) if step < 1 else 0
+        return float(f"{(math.floor(value / step) * step):.{prec}f}")
 
 def generate_unique_pid(symbol: str = "") -> str:
     """
@@ -1383,6 +1396,7 @@ class OpenPos:
     is_adopted: bool = False  # True if position was adopted from exchange (don't auto partial-close)
     # v2.1.10: Adoption grace period to prevent infinite re-adoption during network issues
     adoption_time: float = 0.0  # Timestamp when position was adopted (prevent immediate removal)
+    is_remnant: bool = False  # fix/leftover: True if adopted dust remnant (< REMNANT_NOTIONAL_USD)
 
 # ========== fix/drawdown-trading-pnl (004): trading-PnL ledger ==========
 # Kraken multi-collateral ("flex") account:
@@ -2224,6 +2238,17 @@ class Trader:
                 logging.error(f"❌ ADOPTED {sym}: Bracket placement failed: {e} - position UNPROTECTED!")
                 native_ok = False
 
+        # fix/leftover: classify adopted dust remnants (< REMNANT_NOTIONAL_USD)
+        cs = self.ex.rules.get(sym, MarketRule()).contractSize or 1.0
+        _adopt_px = entry if (entry and entry > 0) else (self.ex.fetch_last_price(sym) or 0.0)
+        _adopt_notional = abs(float(size)) * float(_adopt_px) * float(cs)
+        _is_remnant = (0.0 < _adopt_notional < REMNANT_NOTIONAL_USD)
+        if _is_remnant:
+            logging.info(
+                f"🧹 ADOPTED REMNANT {side} {size} {sym} (~{_adopt_notional:.2f} USD < {REMNANT_NOTIONAL_USD:.0f} USD) "
+                f"- close will not consume daily trade limit"
+            )
+
         # v3.5: Use unique timestamp-based PID to prevent collisions
         pid = generate_unique_pid(sym)
         op = OpenPos(
@@ -2238,7 +2263,8 @@ class Trader:
             native_tp_id=native_tp_id,
             native_sl_id=native_sl_id,
             is_adopted=True,  # v2.1.10: Mark as adopted
-            adoption_time=time.time()  # v2.1.10: Record adoption timestamp for grace period
+            adoption_time=time.time(),  # v2.1.10: Record adoption timestamp for grace period
+            is_remnant=_is_remnant,
         )
 
         if USE_LAYERED_TP:
@@ -2762,6 +2788,9 @@ class Trader:
             # v2.1.8: Detect if breakeven was already set (SL at entry level)
             breakeven_was_set = abs(sl - entry) < 0.01  # Within $0.01 of entry = breakeven
             
+            _cs_s = self.ex.rules.get(sym, MarketRule()).contractSize or 1.0
+            _notional_s = abs(float(amt)) * float(entry if entry > 0 else last) * float(_cs_s)
+            _is_remnant_s = (0.0 < _notional_s < REMNANT_NOTIONAL_USD)
             self.open[oid] = OpenPos(
                 symbol=sym, side=side, entry=entry, size=amt, tp=tp, sl=sl, 
                 native_brackets=native_brackets,
@@ -2771,7 +2800,8 @@ class Trader:
                 tp1_hit=tp1_already_hit,  # v1.8.4: Mark if already profitable
                 is_adopted=True,  # v2.1.3: Flag as adopted - don't auto partial-close
                 breakeven_set=breakeven_was_set,  # v2.1.8: Restore breakeven flag
-                adoption_time=time.time()  # v2.1.10: Record adoption timestamp for grace period
+                adoption_time=time.time(),  # v2.1.10: Record adoption timestamp for grace period
+                is_remnant=_is_remnant_s,
             )
             adopted_count += 1
             
@@ -3468,7 +3498,21 @@ class Trader:
         # Check if can open
         can_open, reason = self.adaptive.capital_allocator.can_open_position(sym, sym_cfg)
         if not can_open:
-            logging.debug(f"Cannot open {sym}: {reason}")
+            _now_blk = time.time()
+            if not hasattr(self, "_last_alloc_block_log"):
+                self._last_alloc_block_log = {}
+            _last_blk = self._last_alloc_block_log.get(reason, 0.0)
+            if _now_blk - _last_blk >= 300.0:
+                self._last_alloc_block_log[reason] = _now_blk
+                if len(self.open) < MAX_OPEN_POSITIONS and "Max positions" in reason:
+                    logging.warning(
+                        f"⚠️ ADAPTIVE ALLOCATOR BLOCK ({sym}): {reason} "
+                        f"(tracked open={len(self.open)}, allocator={list(self.adaptive.capital_allocator.positions.keys())})"
+                    )
+                else:
+                    logging.info(f"ℹ️ ADAPTIVE BLOCK ({sym}): {reason}")
+            else:
+                logging.debug(f"Cannot open {sym}: {reason}")
             return
         
         # Fetch market data
@@ -3666,50 +3710,61 @@ class Trader:
         op = self.open.get(pid)
         if not op: return
         try:
-            # v2.1.9: Check if position still exists on exchange before attempting to close
-            # Prevents "wouldNotReducePosition" error if position was already closed by exchange
+            # v2.1.9 + fix/leftover: Check live exchange size and close the ENTIRE position on exchange
+            close_size = op.size
             try:
                 ex_positions = self.ex.x.fetch_positions([op.symbol])
-                ex_pos_exists = any(
-                    abs(float(p.get('contracts', 0)) or 0) > 0.0001 
-                    for p in ex_positions if p.get('symbol') == op.symbol
-                )
-                if not ex_pos_exists:
+                exchange_size = 0.0
+                for p in ex_positions or []:
+                    if p.get('symbol') == op.symbol:
+                        sz = abs(float(p.get('contracts') or p.get('amount') or 0) or 0.0)
+                        if sz > 1e-8:
+                            exchange_size = sz
+                            break
+                if exchange_size <= 1e-8:
                     logging.info(f"⚠️ SKIP CLOSE {op.symbol}: position already closed on exchange (likely by SL/TP)")
                     # Position closed by exchange - let reconciliation handle cleanup
                     return
+                if abs(exchange_size - op.size) > 1e-9:
+                    logging.info(f"📐 CLOSE {op.symbol}: using live exchange size {exchange_size} (tracked {op.size})")
+                close_size = exchange_size
             except Exception as check_err:
                 logging.debug(f"Position check failed for {op.symbol}: {check_err} - proceeding with close attempt")
             
             last = self.ex.fetch_last_price(op.symbol) or op.entry
             cs = self.ex.rules.get(op.symbol, MarketRule()).contractSize or 1.0
             # v1.8.9: Use consistent PnL calculation
-            pnl = calculate_pnl(op.entry, last, op.size, op.side, cs)
+            pnl = calculate_pnl(op.entry, last, close_size, op.side, cs)
             opp = "sell" if op.side == "buy" else "buy"
             # v3.5: Use force_market=True for timeouts (guaranteed execution)
-            order = self.ex.create_reduce_market(op.symbol, opp, op.size, force_market=True)
+            order = self.ex.create_reduce_market(op.symbol, opp, close_size, force_market=True)
             if order is None:
                 logging.error(f"❌ CLOSE FAILED {op.symbol}: Order returned None (check create_reduce errors above)")
                 return  # Don't remove from memory if order failed!
             
-            logging.info(f"CLOSE detected for {op.symbol}, id={pid}")
-            db_log("close", op.symbol, op.side, op.size, last, op.tp, op.sl, pnl, {})
-            # V1: record per-symbol stats
-            try:
-                ss = self.symbol_stats.get(op.symbol)
-                if ss is not None:
-                    ss.record_trade(pnl)
-            except Exception:
-                pass
+            is_remnant = bool(getattr(op, "is_remnant", False))
+            logging.info(f"CLOSE detected for {op.symbol}, id={pid}" + (" [remnant]" if is_remnant else ""))
+            db_log("close", op.symbol, op.side, close_size, last, op.tp, op.sl, pnl, {"is_remnant": is_remnant})
+            if not is_remnant:
+                # V1: record per-symbol stats
+                try:
+                    ss = self.symbol_stats.get(op.symbol)
+                    if ss is not None:
+                        ss.record_trade(pnl)
+                except Exception:
+                    pass
+                
+                # v2.0: COOLDOWN BUG FIX - record close time to enforce cooldown!
+                self.symbol_last_close_time[op.symbol] = time.time()
+                logging.info(f"⏰ COOLDOWN SET {op.symbol}: {SYMBOL_COOLDOWN_SEC}s (will unblock at {time.strftime('%H:%M:%S', time.localtime(time.time() + SYMBOL_COOLDOWN_SEC))})")
+            else:
+                logging.info(f"🧹 REMNANT CLOSED {op.symbol}: daily trade limit and cooldown unchanged")
             
-            # v2.0: COOLDOWN BUG FIX - record close time to enforce cooldown!
-            self.symbol_last_close_time[op.symbol] = time.time()
-            logging.info(f"⏰ COOLDOWN SET {op.symbol}: {SYMBOL_COOLDOWN_SEC}s (will unblock at {time.strftime('%H:%M:%S', time.localtime(time.time() + SYMBOL_COOLDOWN_SEC))})")
-            
-            # v2.0: Record in adaptive system
+            # v2.0: Record in adaptive system (for remnants, only if actually allocated)
             if self.adaptive and ADAPTIVE_MODULE_AVAILABLE:
-                is_win = pnl > 0
-                self.adaptive.record_trade_close(op.symbol, pnl, is_win)
+                if (not is_remnant) or (op.symbol in self.adaptive.capital_allocator.positions):
+                    is_win = pnl > 0
+                    self.adaptive.record_trade_close(op.symbol, pnl, is_win)
             
             # v1.9.2: Only remove from memory if close succeeded
             self.open.pop(pid, None)
@@ -4588,33 +4643,58 @@ class Trader:
                         logging.info(f"RECONCILE: Position {pid} {op.symbol} closed by exchange ({closure_type}) - estimated PnL: {pnl:.2f} USD")
                         db_log("reconcile_close", op.symbol, op.side, op.size, last, op.tp, op.sl, pnl, {"pid": pid, "estimated": True, "native_brackets": op.native_brackets})
                         
-                        # Update symbol stats
-                        if op.symbol in self.symbol_stats:
-                            self.symbol_stats[op.symbol].record_trade(pnl)
-                        
-                        # v1.6.7: Track losses and wins, handle recovery mode
-                        if pnl < -0.001:  # True loss (with 0.1 cent tolerance for rounding)
-                            self.streak_losses += 1
-                            # Decrement recovery attempts if in recovery mode
-                            if self.recovery_mode and self.recovery_trades_remaining > 0:
-                                self.recovery_trades_remaining -= 1
-                                logging.warning(f"🔄 RECOVERY TRADE LOST: {self.recovery_trades_remaining} attempts remaining")
-                        elif pnl > 0.001:  # Win
-                            self.streak_losses = 0
-                            # Exit recovery mode on win
-                            if self.recovery_mode:
-                                logging.info(f"✅ RECOVERY SUCCESSFUL: Win after {MAX_CONSEC_LOSSES} losses - streak reset")
-                                self.recovery_mode = False
-                                self.recovery_trades_remaining = 0
-                        # else: break-even ($0.00) - don't change streak
-                        
-                        # v2.0: COOLDOWN BUG FIX - record close time (not cooldown end time!)
-                        self.symbol_last_close_time[op.symbol] = time.time()
-                        self.symbol_cooldowns[op.symbol] = time.time() + SYMBOL_COOLDOWN_SEC  # legacy
-                        logging.info(f"⏰ COOLDOWN SET {op.symbol}: {SYMBOL_COOLDOWN_SEC}s after native close")
+                        is_remnant = bool(getattr(op, "is_remnant", False))
+                        if not is_remnant:
+                            # Update symbol stats
+                            if op.symbol in self.symbol_stats:
+                                self.symbol_stats[op.symbol].record_trade(pnl)
+                            
+                            # v1.6.7: Track losses and wins, handle recovery mode
+                            if pnl < -0.001:  # True loss (with 0.1 cent tolerance for rounding)
+                                self.streak_losses += 1
+                                # Decrement recovery attempts if in recovery mode
+                                if self.recovery_mode and self.recovery_trades_remaining > 0:
+                                    self.recovery_trades_remaining -= 1
+                                    logging.warning(f"🔄 RECOVERY TRADE LOST: {self.recovery_trades_remaining} attempts remaining")
+                            elif pnl > 0.001:  # Win
+                                self.streak_losses = 0
+                                # Exit recovery mode on win
+                                if self.recovery_mode:
+                                    logging.info(f"✅ RECOVERY SUCCESSFUL: Win after {MAX_CONSEC_LOSSES} losses - streak reset")
+                                    self.recovery_mode = False
+                                    self.recovery_trades_remaining = 0
+                            # else: break-even ($0.00) - don't change streak
+                            
+                            # v2.0: COOLDOWN BUG FIX - record close time (not cooldown end time!)
+                            self.symbol_last_close_time[op.symbol] = time.time()
+                            self.symbol_cooldowns[op.symbol] = time.time() + SYMBOL_COOLDOWN_SEC  # legacy
+                            logging.info(f"⏰ COOLDOWN SET {op.symbol}: {SYMBOL_COOLDOWN_SEC}s after native close")
+                        else:
+                            logging.info(f"🧹 RECONCILE REMNANT CLOSED {op.symbol}: daily trade limit and cooldown unchanged")
+
+                        # fix/reconcile-allocator: release adaptive slot/capital on exchange-side close!
+                        if self.adaptive and ADAPTIVE_MODULE_AVAILABLE:
+                            if (not is_remnant) or (op.symbol in self.adaptive.capital_allocator.positions):
+                                try:
+                                    self.adaptive.record_trade_close(op.symbol, pnl, pnl > 0)
+                                except Exception as _ad_err:
+                                    logging.error(f"RECONCILE adaptive record_trade_close failed for {op.symbol}: {_ad_err}")
                         
                         # Remove from tracked positions
                         del self.open[pid]
+
+            # fix/reconcile-allocator: defensive ghost-allocation sync against tracked open positions
+            if self.adaptive and ADAPTIVE_MODULE_AVAILABLE:
+                _tracked_syms = {op.symbol for op in self.open.values()}
+                _alloc_syms = list(self.adaptive.capital_allocator.positions.keys())
+                for _ghost_sym in _alloc_syms:
+                    if _ghost_sym not in _tracked_syms:
+                        logging.warning(f"🧹 RECONCILE: Freed ghost adaptive allocation for {_ghost_sym} (not in tracked open positions)")
+                        self.adaptive.capital_allocator.deallocate(_ghost_sym)
+                        self.adaptive.current_positions.pop(_ghost_sym, None)
+                for _ghost_sym in list(self.adaptive.current_positions.keys()):
+                    if _ghost_sym not in _tracked_syms:
+                        self.adaptive.current_positions.pop(_ghost_sym, None)
         except Exception as e:
             logging.error(f"Position reconciliation failed: {e}")
             # v1.4.3 FIX: Don't let exceptions break watchdog - exit cleanly and retry next cycle
