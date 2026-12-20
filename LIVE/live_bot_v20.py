@@ -150,6 +150,23 @@ MAX_OPEN_POSITIONS  = getenv_int("MAX_OPEN_POSITIONS", 3)   # v1.9.1: Changed de
 ONE_POS_PER_SYMBOL  = getenv_bool("ONE_POSITION_PER_SYMBOL", True)
 DEFAULT_LEVERAGE    = getenv_num("DEFAULT_LEVERAGE", 7.0)
 
+# feat/v20-fees-and-donchian-1h: Pakiet 1 + Pakiet 2 configuration
+SIGNAL_ENGINE                = getenv_str("SIGNAL_ENGINE", "legacy_adaptive").strip().lower()
+DONCHIAN_LOOKBACK            = getenv_int("DONCHIAN_LOOKBACK", 20)
+DONCHIAN_ATR_PERIOD          = getenv_int("DONCHIAN_ATR_PERIOD", 14)
+DONCHIAN_SL_ATR_MULT         = getenv_num("DONCHIAN_SL_ATR_MULT", 2.0)
+DONCHIAN_TP1_ATR_MULT        = getenv_num("DONCHIAN_TP1_ATR_MULT", 3.0)
+DONCHIAN_TP_ATR_MULT         = getenv_num("DONCHIAN_TP_ATR_MULT", 6.0)
+DONCHIAN_TRAIL_ATR_MULT      = getenv_num("DONCHIAN_TRAIL_ATR_MULT", 1.5)
+DONCHIAN_SL_MIN_PCT          = getenv_num("DONCHIAN_SL_MIN_PCT", 0.008)
+DONCHIAN_SL_MAX_PCT          = getenv_num("DONCHIAN_SL_MAX_PCT", 0.080)
+DONCHIAN_TRADE_NOTIONAL_USD  = getenv_num("DONCHIAN_TRADE_NOTIONAL_USD", 200.0)
+DONCHIAN_BTC_SYMBOL          = getenv_str("DONCHIAN_BTC_SYMBOL", "BTC/USD:USD")
+FILTER_DB_LOG_THROTTLE_SEC   = getenv_int("FILTER_DB_LOG_THROTTLE_SEC", 3600)
+CAPITAL_REFRESH_INTERVAL_SEC = getenv_int("CAPITAL_REFRESH_INTERVAL_SEC", 300)
+TAKER_FEE_FALLBACK_RATE      = getenv_num("TAKER_FEE_FALLBACK_RATE", 0.0005)
+HTTP_503_BACKOFF_STEPS       = (5.0, 15.0, 30.0)
+
 # Brackets & trailing
 BRACKET_MODE        = getenv_str("BRACKET_MODE", "native")   # native|exchange|algo
 STOP_TRIGGER        = getenv_str("STOP_TRIGGER", "last")     # last|mark|index
@@ -1397,6 +1414,142 @@ class OpenPos:
     # v2.1.10: Adoption grace period to prevent infinite re-adoption during network issues
     adoption_time: float = 0.0  # Timestamp when position was adopted (prevent immediate removal)
     is_remnant: bool = False  # fix/leftover: True if adopted dust remnant (< REMNANT_NOTIONAL_USD)
+    trail_gap_pct: float = 0.0  # feat/donchian-1h: per-position ATR trailing gap override (0 = use default)
+
+
+# ========== feat/v20-fees-and-donchian-1h: pure signal & backoff helpers ==========
+
+def is_http_503_error(exc: Exception) -> bool:
+    """Return True if exception looks like a transient Kraken HTTP 503 / server unavailable error."""
+    if isinstance(exc, ccxt.ExchangeNotAvailable):
+        return True
+    msg = str(exc).lower()
+    return ("503" in msg) or ("service unavailable" in msg) or ("no server is available" in msg)
+
+
+def compute_503_backoff(consecutive_503: int) -> float:
+    """Bounded backoff for transient HTTP 503 errors: 5s -> 15s -> 30s cap."""
+    idx = max(0, min(int(consecutive_503) - 1, len(HTTP_503_BACKOFF_STEPS) - 1))
+    return float(HTTP_503_BACKOFF_STEPS[idx])
+
+
+def completed_bars_1h(bars: List[Dict[str, float]], now_ms: Optional[int] = None) -> List[Dict[str, float]]:
+    """Drop the currently-forming 1h candle if its open timestamp is < 1h ago (no lookahead/repaint)."""
+    if not bars:
+        return []
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    last_ts = int(bars[-1].get("time") or 0)
+    if last_ts > 0 and (now_ms - last_ts) < 3_600_000:
+        return list(bars[:-1])
+    return list(bars)
+
+
+def calc_atr_from_bars(bars: List[Dict[str, float]], period: int = 14) -> float:
+    """Wilder ATR(period) from OHLCV dicts with keys high, low, close."""
+    if len(bars) <= period or period <= 0:
+        return 0.0
+    trs: List[float] = []
+    for i in range(1, len(bars)):
+        hi = float(bars[i]["high"])
+        lo = float(bars[i]["low"])
+        pc = float(bars[i - 1]["close"])
+        trs.append(max(hi - lo, abs(hi - pc), abs(lo - pc)))
+    if len(trs) < period:
+        return 0.0
+    atr_val = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        atr_val = (atr_val * (period - 1) + tr) / period
+    return float(atr_val)
+
+
+def evaluate_btc_trend_1h(
+    btc_bars: List[Dict[str, float]],
+    fast: int = 20,
+    slow: int = 50,
+    now_ms: Optional[int] = None,
+) -> Optional[str]:
+    """Determine BTC 1h trend direction on completed candles: 'buy' if EMA20>EMA50, 'sell' if EMA20<EMA50."""
+    closed = completed_bars_1h(btc_bars, now_ms=now_ms)
+    if len(closed) < slow:
+        return None
+    closes = [float(b["close"]) for b in closed]
+    e_fast = ema(closes, fast)
+    e_slow = ema(closes, slow)
+    if not e_fast or not e_slow:
+        return None
+    if e_fast[-1] > e_slow[-1]:
+        return "buy"
+    if e_fast[-1] < e_slow[-1]:
+        return "sell"
+    return None
+
+
+def evaluate_donchian_1h_signal(
+    sym_bars: List[Dict[str, float]],
+    btc_trend: Optional[str],
+    lookback: int = DONCHIAN_LOOKBACK,
+    atr_period: int = DONCHIAN_ATR_PERIOD,
+    sl_atr: float = DONCHIAN_SL_ATR_MULT,
+    tp1_atr: float = DONCHIAN_TP1_ATR_MULT,
+    tp_atr: float = DONCHIAN_TP_ATR_MULT,
+    trail_atr: float = DONCHIAN_TRAIL_ATR_MULT,
+    sl_min_pct: float = DONCHIAN_SL_MIN_PCT,
+    sl_max_pct: float = DONCHIAN_SL_MAX_PCT,
+    now_ms: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Evaluate Donchian(lookback) breakout + EMA20/50 + BTC trend alignment on completed 1h candles."""
+    if btc_trend not in ("buy", "sell"):
+        return None
+    closed = completed_bars_1h(sym_bars, now_ms=now_ms)
+    min_bars = max(50, lookback + 2, atr_period + 2)
+    if len(closed) < min_bars:
+        return None
+    closes = [float(b["close"]) for b in closed]
+    e20 = ema(closes, 20)
+    e50 = ema(closes, 50)
+    if not e20 or not e50:
+        return None
+
+    last_bar = closed[-1]
+    prior = closed[-(lookback + 1):-1]
+    if len(prior) < lookback:
+        return None
+    hi_lb = max(float(b["high"]) for b in prior)
+    lo_lb = min(float(b["low"]) for b in prior)
+    price = float(last_bar["close"])
+    if price <= 0:
+        return None
+
+    side: Optional[str] = None
+    if btc_trend == "buy" and price > hi_lb and e20[-1] > e50[-1]:
+        side = "buy"
+    elif btc_trend == "sell" and price < lo_lb and e20[-1] < e50[-1]:
+        side = "sell"
+    if side is None:
+        return None
+
+    atr_val = calc_atr_from_bars(closed, atr_period)
+    if atr_val <= 0:
+        return None
+
+    sl_pct = max(sl_min_pct, min(sl_max_pct, (sl_atr * atr_val) / price))
+    tp1_pct = max(sl_pct * 1.25, (tp1_atr * atr_val) / price)
+    tp_pct = max(sl_pct * 2.5, (tp_atr * atr_val) / price)
+    trail_gap_pct = max(0.006, min(0.060, (trail_atr * atr_val) / price))
+
+    return {
+        "side": side,
+        "close": price,
+        "atr": atr_val,
+        "sl_pct": sl_pct,
+        "tp1_pct": tp1_pct,
+        "tp_pct": tp_pct,
+        "trail_gap_pct": trail_gap_pct,
+        "bar_ts": int(last_bar.get("time") or 0),
+        "donchian_high": hi_lb,
+        "donchian_low": lo_lb,
+    }
 
 # ========== fix/drawdown-trading-pnl (004): trading-PnL ledger ==========
 # Kraken multi-collateral ("flex") account:
@@ -1554,6 +1707,10 @@ class Trader:
         self._adopted_at_start = False  # Prevent repeated adopt spam
         self._loss_guard_logged_active = False  # Track loss_guard log state
         self._last_watchdog_log_ts = 0.0  # Throttle watchdog logs
+        self._filter_db_log_last: Dict[Tuple[str, str], float] = {}  # Throttle volume_filter/daily_limit logs
+        self._ohlcv_1h_cache: Dict[str, Tuple[int, List[Dict[str, float]]]] = {}  # (hour_bucket, bars)
+        self._donchian_last_bar_ts: Dict[str, int] = {}  # Prevent re-entry on same 1h bar
+        self._last_capital_refresh_ts: float = 0.0
         
         # v2.1: PROFIT PROTECTION STATS - track effectiveness
         self.breakeven_triggers = 0  # Count how many times breakeven activated
@@ -1828,6 +1985,107 @@ class Trader:
         
         return in_range
     
+    def _should_log_filter_event(self, kind: str, sym: str, now: Optional[float] = None) -> bool:
+        """Throttle repetitive volume_filter/daily_limit DB & INFO logs to once per FILTER_DB_LOG_THROTTLE_SEC."""
+        if not hasattr(self, "_filter_db_log_last"):
+            self._filter_db_log_last = {}
+        ts = time.time() if now is None else float(now)
+        key = (kind, sym)
+        last = self._filter_db_log_last.get(key)
+        if last is None or (ts - last) >= FILTER_DB_LOG_THROTTLE_SEC:
+            self._filter_db_log_last[key] = ts
+            return True
+        return False
+
+    def fetch_recent_trade_costs(
+        self,
+        sym: str,
+        since_ts: float,
+        expected_notional: float = 0.0,
+        sides: int = 2,
+    ) -> Dict[str, Any]:
+        """Safely fetch actual Kraken Futures fees & funding for recent fills; never raises."""
+        fee_total = 0.0
+        funding_total = 0.0
+        fills_count = 0
+        try:
+            since_ms = max(0, int((float(since_ts) - 5.0) * 1000))
+            trades = self.ex.x.fetch_my_trades(sym, since=since_ms, limit=30)
+            for t in trades or []:
+                t_ts = t.get("timestamp")
+                if t_ts is not None and int(t_ts) < since_ms:
+                    continue
+                fills_count += 1
+                fee_obj = t.get("fee") or {}
+                if isinstance(fee_obj, dict) and fee_obj.get("cost") is not None:
+                    fee_total += abs(float(fee_obj["cost"]))
+                info = t.get("info") or {}
+                if isinstance(info, dict):
+                    rf = info.get("realized_funding") or info.get("funding") or 0.0
+                    try:
+                        funding_total += float(rf)
+                    except (TypeError, ValueError):
+                        pass
+            if fills_count > 0:
+                return {
+                    "fee": round(fee_total, 6),
+                    "funding": round(funding_total, 6),
+                    "fills_count": fills_count,
+                    "fee_source": "exchange",
+                }
+        except Exception as e:
+            logging.debug(f"fetch_recent_trade_costs({sym}) fallback: {e}")
+
+        est_fee = abs(float(expected_notional)) * TAKER_FEE_FALLBACK_RATE * max(1, int(sides))
+        return {
+            "fee": round(est_fee, 6),
+            "funding": 0.0,
+            "fills_count": 0,
+            "fee_source": "estimated",
+        }
+
+    def fetch_ohlcv_1h(self, sym: str, limit: int = 80) -> List[Dict[str, float]]:
+        """Fetch 1h OHLCV candles with per-hour caching so 15s loop iterations do not spam Kraken."""
+        if not hasattr(self, "_ohlcv_1h_cache"):
+            self._ohlcv_1h_cache = {}
+        hour_bucket = int(time.time() // 3600)
+        cached = self._ohlcv_1h_cache.get(sym)
+        if cached is not None and cached[0] == hour_bucket and len(cached[1]) >= min(limit, 55):
+            return list(cached[1])
+        try:
+            bars = self.ex.x.fetch_ohlcv(sym, timeframe="1h", limit=limit)
+            parsed = [
+                {"time": b[0], "open": b[1], "high": b[2], "low": b[3], "close": b[4], "vol": b[5], "volume": b[5]}
+                for b in (bars or [])
+            ]
+            if parsed:
+                self._ohlcv_1h_cache[sym] = (hour_bucket, parsed)
+            return parsed
+        except Exception as e:
+            logging.debug(f"fetch_ohlcv_1h({sym}) failed: {e}")
+            return list(cached[1]) if cached else []
+
+    def maybe_refresh_adaptive_capital(self, force: bool = False) -> Optional[float]:
+        """Periodically refresh CapitalAllocator.total_capital from live account equity."""
+        if not (self.adaptive and ADAPTIVE_MODULE_AVAILABLE):
+            return None
+        now = time.time()
+        last = getattr(self, "_last_capital_refresh_ts", 0.0)
+        if not force and (now - last) < CAPITAL_REFRESH_INTERVAL_SEC:
+            return None
+        self._last_capital_refresh_ts = now
+        try:
+            equity, _ = self.ex.fetch_balance_usd()
+            if equity and equity >= max(50.0, MIN_EQUITY_TO_TRADE * 0.5):
+                prev = float(self.adaptive.capital_allocator.total_capital or 0.0)
+                self.adaptive.capital_allocator.update_capital(float(equity))
+                if prev > 0 and abs(equity - prev) / prev >= 0.01:
+                    logging.info(f"💰 Adaptive capital refreshed: {prev:.2f} USD -> {equity:.2f} USD")
+                return float(equity)
+        except Exception as e:
+            logging.debug(f"maybe_refresh_adaptive_capital failed: {e}")
+        return None
+
     def check_symbol_daily_limit(self, sym: str) -> bool:
         """
         v3.1: Sprawdza czy nie przekroczono dziennego limitu transakcji dla symbolu.
@@ -1850,7 +2108,8 @@ class Trader:
         trades_today = stats.trades
         
         if trades_today >= daily_limit:
-            logging.info(f"📊 v3.1 DAILY LIMIT: {sym} reached {trades_today}/{daily_limit} trades today - blocking")
+            if self._should_log_filter_event("daily_limit_info", sym):
+                logging.info(f"📊 v3.1 DAILY LIMIT: {sym} reached {trades_today}/{daily_limit} trades today - blocking")
             return False
         
         return True
@@ -2386,15 +2645,17 @@ class Trader:
             # 2. Daily limit filter (per-symbol, stricter than v2.0)
             if not self.check_symbol_daily_limit(sym):
                 logging.debug(f"📊 v3.1: {sym} blocked - daily limit reached")
-                db_log("daily_limit", sym, "", 0, 0, 0, 0, 0,
-                       {"reason": "daily_limit_reached"})
+                if self._should_log_filter_event("daily_limit", sym):
+                    db_log("daily_limit", sym, "", 0, 0, 0, 0, 0,
+                           {"reason": "daily_limit_reached", "throttled_sec": FILTER_DB_LOG_THROTTLE_SEC})
                 return False
             
             # 3. Volume requirement filter (STRICT symbols need higher volume)
             if not self.check_symbol_volume_requirement(sym):
                 logging.debug(f"📉 v3.1: {sym} blocked - insufficient volume")
-                db_log("volume_filter", sym, "", 0, 0, 0, 0, 0,
-                       {"reason": "insufficient_volume"})
+                if self._should_log_filter_event("volume_filter", sym):
+                    db_log("volume_filter", sym, "", 0, 0, 0, 0, 0,
+                           {"reason": "insufficient_volume", "throttled_sec": FILTER_DB_LOG_THROTTLE_SEC})
                 return False
         
         return True
@@ -3495,6 +3756,9 @@ class Trader:
             logging.debug(f"{sym} is disabled (low win rate)")
             return
         
+        # Refresh adaptive capital periodically from live equity
+        self.maybe_refresh_adaptive_capital()
+
         # Check if can open
         can_open, reason = self.adaptive.capital_allocator.can_open_position(sym, sym_cfg)
         if not can_open:
@@ -3515,6 +3779,126 @@ class Trader:
                 logging.debug(f"Cannot open {sym}: {reason}")
             return
         
+        # feat/v20-fees-and-donchian-1h: Optional 1h Donchian(20) + BTC trend + ATR engine
+        if SIGNAL_ENGINE == "donchian_1h_btc":
+            last = self.ex.fetch_last_price(sym)
+            if last is None or last <= 0:
+                return
+            btc_bars = self.fetch_ohlcv_1h(DONCHIAN_BTC_SYMBOL, limit=80)
+            btc_trend = evaluate_btc_trend_1h(btc_bars)
+            if btc_trend is None:
+                return
+            sym_bars = btc_bars if sym == DONCHIAN_BTC_SYMBOL else self.fetch_ohlcv_1h(sym, limit=80)
+            sig = evaluate_donchian_1h_signal(sym_bars, btc_trend)
+            if sig is None:
+                return
+            if not hasattr(self, "_donchian_last_bar_ts"):
+                self._donchian_last_bar_ts = {}
+            if self._donchian_last_bar_ts.get(sym) == sig["bar_ts"]:
+                return
+
+            # Spread guard
+            try:
+                ticker = self.ex.x.fetch_ticker(sym)
+                if ticker and ticker.get("bid") and ticker.get("ask"):
+                    mid = (ticker["bid"] + ticker["ask"]) / 2
+                    if mid > 0 and ((ticker["ask"] - ticker["bid"]) / mid) > sym_cfg.spread_max_pct:
+                        return
+            except Exception:
+                pass
+
+            side = sig["side"]
+            sl_pct = sig["sl_pct"]
+            tp1_pct = sig["tp1_pct"]
+            tp_pct = sig["tp_pct"]
+            trail_gap_pct = sig["trail_gap_pct"]
+
+            alloc = self.adaptive.capital_allocator
+            target_notional = min(
+                DONCHIAN_TRADE_NOTIONAL_USD,
+                alloc.available_capital,
+                max(DONCHIAN_TRADE_NOTIONAL_USD, alloc.total_capital * 0.35),
+            )
+            if target_notional < max(30.0, sym_cfg.min_notional * 0.5):
+                return
+
+            sl = last * (1.0 - sl_pct) if side == "buy" else last * (1.0 + sl_pct)
+            tp1 = (last * (1.0 + tp1_pct) if side == "buy" else last * (1.0 - tp1_pct)) if USE_LAYERED_TP else 0.0
+            tp = last * (1.0 + tp_pct) if side == "buy" else last * (1.0 - tp_pct)
+
+            r = self.ex.rules.get(sym, MarketRule())
+            cs = r.contractSize or 1.0
+            size = round_step(max(target_notional / (last * cs), r.minAmt or r.step), r.step, r.forceInt)
+            if size <= 0:
+                return
+
+            logging.info(
+                f"🚀 DONCHIAN-1H TRADE {sym} ({sym_cfg.symbol_class}): {side.upper()} "
+                f"{target_notional:.0f} USD | BTC={btc_trend} | SL={sl_pct*100:.2f}% TP1={tp1_pct*100:.2f}% "
+                f"TP={tp_pct*100:.2f}% Trail={trail_gap_pct*100:.2f}%"
+            )
+
+            order = None
+            try:
+                order = self.ex.create_market(sym, side, size)
+            except Exception as e:
+                logging.error(f"❌ DONCHIAN-1H ORDER FAILED {sym}: {e}")
+                return
+            if not order:
+                return
+
+            fill_price, filled_amount = self.ex.get_fill_info(sym, order, last)
+            actual_size = filled_amount if filled_amount > 0 else size
+            if actual_size <= 0:
+                return
+
+            sl = fill_price * (1.0 - sl_pct) if side == "buy" else fill_price * (1.0 + sl_pct)
+            tp1 = (fill_price * (1.0 + tp1_pct) if side == "buy" else fill_price * (1.0 - tp1_pct)) if USE_LAYERED_TP else 0.0
+            tp = fill_price * (1.0 + tp_pct) if side == "buy" else fill_price * (1.0 - tp_pct)
+
+            # Place brackets / emergency SL on exchange (exact same safety net as adaptive path)
+            native_ok = False
+            native_tp_id = ""
+            native_sl_id = ""
+            if BRACKET_MODE.lower() == "algo":
+                em_dist = abs(sl - fill_price) * EMERGENCY_SL_MULTIPLIER
+                em_sl = fill_price - em_dist if side == "buy" else fill_price + em_dist
+                try:
+                    _, _, native_sl_id = self.ex.try_native_brackets(sym, side, actual_size, tp=None, sl=em_sl)
+                except Exception as e:
+                    logging.warning(f"⚠️ DONCHIAN-1H emergency SL failed {sym}: {e}")
+            elif BRACKET_MODE.lower() in ("native", "exchange"):
+                try:
+                    native_ok, native_tp_id, native_sl_id = self.ex.try_native_brackets(sym, side, actual_size, tp, sl)
+                except Exception as e:
+                    logging.warning(f"⚠️ DONCHIAN-1H native brackets failed {sym}: {e}")
+
+            oid = self.next_id
+            self.next_id += 1
+            self.open[oid] = OpenPos(
+                symbol=sym, side=side, entry=fill_price, size=actual_size,
+                tp=tp, sl=sl, native_brackets=native_ok, tp1=tp1,
+                peak_price=fill_price, initial_size=actual_size,
+                native_tp_id=native_tp_id, native_sl_id=native_sl_id,
+                trail_gap_pct=trail_gap_pct,
+            )
+            self._donchian_last_bar_ts[sym] = sig["bar_ts"]
+            self.adaptive.record_trade_open(sym, target_notional, sym_cfg.symbol_class)
+            self.symbol_trade_count_daily[sym] = self.symbol_trade_count_daily.get(sym, 0) + 1
+            self.last_trade_time = time.time()
+            db_log("open_adaptive", sym, side, actual_size, fill_price, tp, sl, 0.0, {
+                "engine": "donchian_1h_btc",
+                "btc_trend": btc_trend,
+                "notional": target_notional,
+                "atr": sig["atr"],
+                "sl_pct": sl_pct,
+                "tp1_pct": tp1_pct,
+                "tp_pct": tp_pct,
+                "trail_gap_pct": trail_gap_pct,
+                "bar_ts": sig["bar_ts"],
+            })
+            return
+
         # Fetch market data
         ohlc = self.fetch_ohlcv(sym, 60)
         if len(ohlc) < 50:
@@ -3744,7 +4128,19 @@ class Trader:
             
             is_remnant = bool(getattr(op, "is_remnant", False))
             logging.info(f"CLOSE detected for {op.symbol}, id={pid}" + (" [remnant]" if is_remnant else ""))
-            db_log("close", op.symbol, op.side, close_size, last, op.tp, op.sl, pnl, {"is_remnant": is_remnant})
+            _close_costs = self.fetch_recent_trade_costs(
+                op.symbol, op.opened_at, expected_notional=abs(close_size * last * cs), sides=2
+            )
+            _net_pnl = pnl - _close_costs["fee"] + _close_costs["funding"]
+            db_log("close", op.symbol, op.side, close_size, last, op.tp, op.sl, pnl, {
+                "is_remnant": is_remnant,
+                "gross_pnl": pnl,
+                "fee": _close_costs["fee"],
+                "funding": _close_costs["funding"],
+                "net_pnl": _net_pnl,
+                "fee_source": _close_costs["fee_source"],
+                "fills_count": _close_costs["fills_count"],
+            })
             if not is_remnant:
                 # V1: record per-symbol stats
                 try:
@@ -4238,7 +4634,23 @@ class Trader:
                                                         op.last_tp1_time = time.time()  # v2.1.6: Track TP1 time
                                                         logging.info(f"✅ TP1 HIT {op.symbol}: Closed {actual_filled:.4f}, remaining {op.size:.4f} (verified after {wait_attempt+1}s)")
                                                         self.tp1_hits += 1
-                                                        db_log("tp1_partial", op.symbol, op.side, actual_filled, last, op.tp, op.sl, 0.0, {"remaining": op.size, "requested": close_amount, "wait_time": wait_attempt+1})
+                                                        _tp1_cs = self.ex.rules.get(op.symbol, MarketRule()).contractSize or 1.0
+                                                        _tp1_gross = calculate_pnl(op.entry, last, actual_filled, op.side, _tp1_cs)
+                                                        _tp1_costs = self.fetch_recent_trade_costs(
+                                                            op.symbol, time.time() - 60.0,
+                                                            expected_notional=abs(actual_filled * last * _tp1_cs), sides=1
+                                                        )
+                                                        _tp1_net = _tp1_gross - _tp1_costs["fee"] + _tp1_costs["funding"]
+                                                        db_log("tp1_partial", op.symbol, op.side, actual_filled, last, op.tp, op.sl, _tp1_gross, {
+                                                            "remaining": op.size,
+                                                            "requested": close_amount,
+                                                            "wait_time": wait_attempt+1,
+                                                            "gross_pnl": _tp1_gross,
+                                                            "fee": _tp1_costs["fee"],
+                                                            "funding": _tp1_costs["funding"],
+                                                            "net_pnl": _tp1_net,
+                                                            "fee_source": _tp1_costs["fee_source"],
+                                                        })
                                                         order_filled = True
                                                         break  # Order filled successfully!
                                                     elif wait_attempt < 4:  # Not last attempt
@@ -4371,9 +4783,13 @@ class Trader:
                             if last < op.peak_price:
                                 op.peak_price = last
                         
-                        # v3.0: Use per-symbol trail gap
+                        # v3.0 / feat/donchian-1h: Use position ATR trail_gap_pct if set, else per-symbol trail gap
                         strategy = self.select_strategy_for_symbol(op.symbol)
-                        symbol_trail_gap = strategy.get("trail_gap", ADAPTIVE_TRAIL_GAP)
+                        symbol_trail_gap = (
+                            op.trail_gap_pct
+                            if getattr(op, "trail_gap_pct", 0.0) > 0
+                            else strategy.get("trail_gap", ADAPTIVE_TRAIL_GAP)
+                        )
                         
                         # Calculate SL position based on peak
                         trail_dist = op.peak_price * symbol_trail_gap
@@ -4641,7 +5057,21 @@ class Trader:
                         # v1.4.1 FIX: Removed old streak_losses counting (moved to lines below with break-even fix)
                         closure_type = "native bracket" if op.native_brackets else "algo/external"
                         logging.info(f"RECONCILE: Position {pid} {op.symbol} closed by exchange ({closure_type}) - estimated PnL: {pnl:.2f} USD")
-                        db_log("reconcile_close", op.symbol, op.side, op.size, last, op.tp, op.sl, pnl, {"pid": pid, "estimated": True, "native_brackets": op.native_brackets})
+                        _rec_costs = self.fetch_recent_trade_costs(
+                            op.symbol, op.opened_at, expected_notional=abs(op.size * last * cs), sides=2
+                        )
+                        _rec_net = pnl - _rec_costs["fee"] + _rec_costs["funding"]
+                        db_log("reconcile_close", op.symbol, op.side, op.size, last, op.tp, op.sl, pnl, {
+                            "pid": pid,
+                            "estimated": True,
+                            "native_brackets": op.native_brackets,
+                            "gross_pnl": pnl,
+                            "fee": _rec_costs["fee"],
+                            "funding": _rec_costs["funding"],
+                            "net_pnl": _rec_net,
+                            "fee_source": _rec_costs["fee_source"],
+                            "fills_count": _rec_costs["fills_count"],
+                        })
                         
                         is_remnant = bool(getattr(op, "is_remnant", False))
                         if not is_remnant:
@@ -4900,11 +5330,18 @@ def main():
                     # v2.1: Track successful operations
                     tr.last_successful_api_call = time.time()
                     tr.consecutive_api_failures = 0
+                    tr._consecutive_503 = 0
                     
                 except (ccxt.NetworkError, ccxt.ExchangeNotAvailable, ccxt.RequestTimeout) as e:
-                    # v2.1: Network errors - don't crash, just log and continue
-                    logging.warning(f"🔌 Network error on {sym}: {type(e).__name__} - skipping symbol")
+                    # v2.1 + feat/503-backoff: bounded backoff on 503 Service Unavailable
                     tr.consecutive_api_failures += 1
+                    if is_http_503_error(e):
+                        tr._consecutive_503 = getattr(tr, "_consecutive_503", 0) + 1
+                        wait_s = compute_503_backoff(tr._consecutive_503)
+                        logging.warning(f"🔌 Kraken 503 on {sym} (streak={tr._consecutive_503}) - backing off {wait_s:.0f}s")
+                        time.sleep(wait_s)
+                        break
+                    logging.warning(f"🔌 Network error on {sym}: {type(e).__name__} - skipping symbol")
                     continue
                 except Exception as e:
                     logging.error(f"❌ try_open failed for {sym}: {e}")
