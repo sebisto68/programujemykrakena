@@ -195,6 +195,14 @@ DEFAULT_SYMBOL_CLASSES: Dict[str, str] = {
     'DOGE/USD:USD': 'SMALL_CAP',
     'SHIB/USD:USD': 'SMALL_CAP',
     'PEPE/USD:USD': 'SMALL_CAP',
+    'ENA/USD:USD': 'MID_CAP',
+    'NEAR/USD:USD': 'LARGE_CAP',
+    'SUI/USD:USD': 'LARGE_CAP',
+    'ZEC/USD:USD': 'MID_CAP',
+    'HYPE/USD:USD': 'MID_CAP',
+    'TAO/USD:USD': 'MID_CAP',
+    'INJ/USD:USD': 'MID_CAP',
+    'BNB/USD:USD': 'LARGE_CAP',
 }
 
 
@@ -863,10 +871,17 @@ class SignalScorer:
         # 2. VOLUME SCORE (with fallback if volume not available)
         volume_ratio = 1.0  # Default neutral volume ratio
         try:
-            volumes = [c.get('volume', 0) for c in ohlcv[-20:] if c.get('volume')]
+            volumes = [
+                float(c.get('volume') if c.get('volume') is not None else (c.get('vol') or 0))
+                for c in ohlcv[-20:]
+                if (c.get('volume') or c.get('vol'))
+            ]
             if volumes:
                 avg_volume = sum(volumes) / len(volumes)
-                current_volume = ohlcv[-1].get('volume', avg_volume)
+                _last_vol = ohlcv[-1].get('volume')
+                if _last_vol is None:
+                    _last_vol = ohlcv[-1].get('vol', avg_volume)
+                current_volume = float(_last_vol if _last_vol is not None else avg_volume)
                 volume_ratio = current_volume / avg_volume if avg_volume > 0 else 1.0
                 
                 if volume_ratio > 1.5:
