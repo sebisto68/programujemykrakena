@@ -1429,7 +1429,7 @@ class AdaptiveUniverseTrader:
             'opened_at': time.time(),
         }
     
-    def record_trade_close(self, symbol: str, pnl: float, is_win: bool) -> None:
+    def record_trade_close(self, symbol: str, pnl: float, is_win: bool, is_breakeven: bool = False) -> None:
         """Record that a trade was closed"""
         self.capital_allocator.deallocate(symbol)
         
@@ -1440,11 +1440,11 @@ class AdaptiveUniverseTrader:
         sym_cfg = get_symbol_config(symbol)
         sym_cfg.record_trade(pnl, is_win)
         
-        # Track consecutive losses for emergency protocol
+        # Track consecutive losses for emergency protocol (BE/scratch exits are neutral)
         if is_win:
             self.consecutive_losses = 0
             self.emergency_flags['high_loss_streak'] = False
-        else:
+        elif not is_breakeven:
             self.consecutive_losses += 1
             if self.consecutive_losses >= 3:
                 self.emergency_flags['high_loss_streak'] = True
