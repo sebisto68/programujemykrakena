@@ -1986,7 +1986,7 @@ class Trader:
         return in_range
     
     def _should_log_filter_event(self, kind: str, sym: str, now: Optional[float] = None) -> bool:
-        """Throttle repetitive volume_filter/daily_limit DB & INFO logs to once per FILTER_DB_LOG_THROTTLE_SEC."""
+        """Throttle repetitive hours_filter/volume_filter/daily_limit DB & INFO logs to once per FILTER_DB_LOG_THROTTLE_SEC."""
         if not hasattr(self, "_filter_db_log_last"):
             self._filter_db_log_last = {}
         ts = time.time() if now is None else float(now)
@@ -2638,8 +2638,9 @@ class Trader:
             # 1. Trading hours filter (based on per-hour PnL analysis)
             if not self.is_symbol_trading_hour(sym):
                 logging.debug(f"⏰ v3.1: {sym} blocked - outside trading hours")
-                db_log("hours_filter", sym, "", 0, 0, 0, 0, 0, 
-                       {"reason": "outside_trading_hours"})
+                if self._should_log_filter_event("hours_filter", sym):
+                    db_log("hours_filter", sym, "", 0, 0, 0, 0, 0,
+                           {"reason": "outside_trading_hours", "throttled_sec": FILTER_DB_LOG_THROTTLE_SEC})
                 return False
             
             # 2. Daily limit filter (per-symbol, stricter than v2.0)
