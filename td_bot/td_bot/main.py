@@ -3,6 +3,11 @@ LIVE requires TD_MODE=live AND TD_LIVE_CONFIRM=NO_INTERFERENCE_FIX_DEPLOYED (own
 stop adopting foreign positions first - see docs/INTERFERENCE.md)."""
 import json, logging, os, sys, time, datetime as dt
 from logging.handlers import RotatingFileHandler
+try:
+    from ccxt.base.errors import NetworkError as CcxtNetworkError
+except Exception:  # pragma: no cover - fallback when ccxt is absent
+    class CcxtNetworkError(Exception):
+        pass
 from . import config as C, risk, state as S, strategy
 from .broker import PaperBroker, LiveBroker, make_cid
 from .lock import InstanceLock, AlreadyRunning
@@ -10,6 +15,7 @@ from .lock import InstanceLock, AlreadyRunning
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 log = logging.getLogger("tdbot")
 TF_MS = 4 * 3600 * 1000
+FETCH_TICKERS_BACKOFF_SEC = (1, 2, 4)
 
 
 def setup_logging(cfg):
@@ -82,10 +88,32 @@ class Bot:
             except Exception as e:
                 log.warning("sync %s failed: %s", sym, e)
 
+    def _fetch_tickers_with_retry(self, syms):
+        attempts = len(FETCH_TICKERS_BACKOFF_SEC) + 1
+        for attempt in range(attempts):
+            try:
+                return self.x.fetch_tickers(syms)
+            except CcxtNetworkError as e:
+                if attempt < len(FETCH_TICKERS_BACKOFF_SEC):
+                    delay = FETCH_TICKERS_BACKOFF_SEC[attempt]
+                    log.warning(
+                        "fetch_tickers NetworkError (attempt %d/%d, retry in %ds): %s",
+                        attempt + 1, attempts, delay, e,
+                    )
+                    time.sleep(delay)
+                else:
+                    log.warning(
+                        "fetch_tickers failed after %d retries (skipping iteration): %s",
+                        len(FETCH_TICKERS_BACKOFF_SEC), e,
+                    )
+                    return None
+
     def step(self, now_ms=None):
         now_ms = now_ms or int(time.time() * 1000)
         syms = list(self.symbols.values())
-        tick = self.x.fetch_tickers(syms)
+        tick = self._fetch_tickers_with_retry(syms)
+        if tick is None:
+            return
         prices = {s: float(t.get("last") or t.get("close") or 0) for s, t in tick.items() if (t.get("last") or t.get("close"))}
         # exits
         if self.broker.live:
