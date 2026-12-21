@@ -179,6 +179,7 @@ TRAIL_UPDATE_MIN_S  = getenv_int("TRAIL_UPDATE_MIN_SECS", 15)
 
 # v2.1: Breakeven profit protection - move SL to entry when profitable
 BREAKEVEN_AT_PROFIT_PCT = getenv_num("BREAKEVEN_AT_PROFIT_PCT", 0.005)  # 0.5% profit triggers breakeven
+BREAKEVEN_BUFFER_PCT    = getenv_num("BREAKEVEN_BUFFER_PCT", 0.0)      # Extra profit buffer on BE SL (e.g. 0.0015 = +0.15%)
 
 # V1: minimum ATR (as fraction of price) required to consider a signal (volatility filter)
 MIN_ATR_FOR_SIGNAL_PCT = getenv_num("MIN_ATR_FOR_SIGNAL_PCT", 0.0003)  # 0.03% (reduced from 0.5% to allow more trades)
@@ -1986,7 +1987,7 @@ class Trader:
         return in_range
     
     def _should_log_filter_event(self, kind: str, sym: str, now: Optional[float] = None) -> bool:
-        """Throttle repetitive volume_filter/daily_limit DB & INFO logs to once per FILTER_DB_LOG_THROTTLE_SEC."""
+        """Throttle repetitive hours_filter/volume_filter/daily_limit DB & INFO logs to once per FILTER_DB_LOG_THROTTLE_SEC."""
         if not hasattr(self, "_filter_db_log_last"):
             self._filter_db_log_last = {}
         ts = time.time() if now is None else float(now)
@@ -1995,6 +1996,26 @@ class Trader:
         if last is None or (ts - last) >= FILTER_DB_LOG_THROTTLE_SEC:
             self._filter_db_log_last[key] = ts
             return True
+        return False
+
+    @staticmethod
+    def _breakeven_sl(entry: float, side: str) -> float:
+        """Compute breakeven SL with optional fee/slippage buffer in the profitable direction."""
+        buf = max(0.0, float(BREAKEVEN_BUFFER_PCT))
+        if side == "buy":
+            return entry * (1.0 + buf)
+        return entry * (1.0 - buf)
+
+    @staticmethod
+    def _is_breakeven_scratch_exit(op: OpenPos, pnl: float, notional: float = 0.0) -> bool:
+        """True if exit is a breakeven/scratch (exact ~$0 or tiny fee/slippage loss after BE was armed)."""
+        if abs(pnl) <= 0.001:
+            return True
+        if getattr(op, "breakeven_set", False) and pnl <= 0.001:
+            # Allow tiny slippage/fee loss on a BE stop (up to max($0.05, 0.30% of notional))
+            tol = max(0.05, abs(float(notional)) * 0.003)
+            if abs(pnl) <= tol:
+                return True
         return False
 
     def fetch_recent_trade_costs(
@@ -2638,8 +2659,9 @@ class Trader:
             # 1. Trading hours filter (based on per-hour PnL analysis)
             if not self.is_symbol_trading_hour(sym):
                 logging.debug(f"⏰ v3.1: {sym} blocked - outside trading hours")
-                db_log("hours_filter", sym, "", 0, 0, 0, 0, 0, 
-                       {"reason": "outside_trading_hours"})
+                if self._should_log_filter_event("hours_filter", sym):
+                    db_log("hours_filter", sym, "", 0, 0, 0, 0, 0,
+                           {"reason": "outside_trading_hours", "throttled_sec": FILTER_DB_LOG_THROTTLE_SEC})
                 return False
             
             # 2. Daily limit filter (per-symbol, stricter than v2.0)
@@ -4159,8 +4181,12 @@ class Trader:
             # v2.0: Record in adaptive system (for remnants, only if actually allocated)
             if self.adaptive and ADAPTIVE_MODULE_AVAILABLE:
                 if (not is_remnant) or (op.symbol in self.adaptive.capital_allocator.positions):
-                    is_win = pnl > 0
-                    self.adaptive.record_trade_close(op.symbol, pnl, is_win)
+                    is_be_scratch = self._is_breakeven_scratch_exit(op, pnl, notional=abs(close_size * last * cs))
+                    is_win = pnl > 0.001
+                    try:
+                        self.adaptive.record_trade_close(op.symbol, pnl, is_win, is_breakeven=is_be_scratch)
+                    except TypeError:
+                        self.adaptive.record_trade_close(op.symbol, pnl, is_win)
             
             # v1.9.2: Only remove from memory if close succeeded
             self.open.pop(pid, None)
@@ -4333,7 +4359,7 @@ class Trader:
             position_age_minutes = (now - op.opened_at) / 60
             
             # Stage 1: After MAX_HOLD_TIME, check momentum
-            if position_age_minutes > MAX_HOLD_TIME_MINUTES:
+            if MAX_HOLD_TIME_MINUTES > 0 and position_age_minutes > MAX_HOLD_TIME_MINUTES:
                 hours_held = position_age_minutes / 60
                 required_change_pct = hours_held * MIN_MOMENTUM_PCT_PER_HOUR
                 actual_change_pct = abs(last - op.entry) / op.entry * 100 if op.entry > 0 else 0
@@ -4356,7 +4382,7 @@ class Trader:
             # ─────────────────────────────────────────────────────────────────
             TP1_TIMEOUT_MINUTES = getenv_int("TP1_TIMEOUT_MINUTES", 240)  # Zwiększony do 4h (było 2h)
             
-            if position_age_minutes > TP1_TIMEOUT_MINUTES and not op.tp1_hit:
+            if TP1_TIMEOUT_MINUTES > 0 and position_age_minutes > TP1_TIMEOUT_MINUTES and not op.tp1_hit:
                 # Oblicz aktualny PnL%
                 if op.side == "buy":
                     pnl_pct = (last - op.entry) / op.entry * 100
@@ -4419,7 +4445,7 @@ class Trader:
             
             # v1.1: Position timeout check (legacy fallback)
             position_age_hours = (now - op.opened_at) / 3600
-            if position_age_hours > MAX_POSITION_AGE_HOURS:
+            if MAX_POSITION_AGE_HOURS > 0 and position_age_hours > MAX_POSITION_AGE_HOURS:
                 logging.warning(f"Position {pid} {op.symbol} TIMEOUT after {position_age_hours:.1f}h (max={MAX_POSITION_AGE_HOURS}h) - force close")
                 db_log("position_timeout", op.symbol, op.side, op.size, last, op.tp, op.sl, 0.0, {"age_hours": position_age_hours})
                 to_close.append(pid)
@@ -4462,22 +4488,23 @@ class Trader:
                                 
                                 # Move to breakeven after TP1
                                 # v2.1.9: Update on exchange
-                                if BREAKEVEN_AFTER_TP1 and op.sl != op.entry:
+                                be_sl = self._breakeven_sl(op.entry, op.side)
+                                if BREAKEVEN_AFTER_TP1 and op.sl != be_sl:
                                     old_sl = op.sl
-                                    op.sl = op.entry
+                                    op.sl = be_sl
                                     op.breakeven_set = True  # v2.1: Mark breakeven as set
                                     
                                     if op.native_sl_id:
                                         try:
                                             self.ex.x.cancel_order(op.native_sl_id, op.symbol)
-                                            sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=op.entry)
+                                            sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=be_sl)
                                             if sl_placed:
                                                 op.native_sl_id = new_sl_id
-                                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {op.entry:.4f} after adopted TP1 - updated on exchange")
+                                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} after adopted TP1 - updated on exchange")
                                         except Exception as e:
                                             logging.error(f"❌ BREAKEVEN exchange update failed: {e}")
                                     else:
-                                        logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to entry {op.entry:.4f} after adopted TP1")
+                                        logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl:.4f} after adopted TP1")
                             except Exception as e:
                                 logging.error(f"Adopted TP1 partial close failed for {op.symbol}: {e}")
                         elif close_amount < min_contract:
@@ -4485,24 +4512,26 @@ class Trader:
                             if op.partial_closed == 0:
                                 logging.info(f"⚠️ ADOPTED {op.symbol} size {op.initial_size} too small for TP1 partial, skipping to trailing")
                                 op.partial_closed = -1  # Flag: TP1 skipped (size too small)
-                            if BREAKEVEN_AFTER_TP1 and op.sl != op.entry:
-                                op.sl = op.entry
+                            be_sl = self._breakeven_sl(op.entry, op.side)
+                            if BREAKEVEN_AFTER_TP1 and op.sl != be_sl:
+                                op.sl = be_sl
                                 op.breakeven_set = True  # v2.1: Mark breakeven as set
-                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to entry {op.entry}")
+                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl}")
                     
                     # v2.1: BREAKEVEN AT PROFIT - move SL to entry when profitable (ONCE ONLY!)
                     # v2.1.10 CRITICAL FIX: Don't override trailing protection!
                     # Skip breakeven if trailing already activated (even if SL not yet at entry level)
                     # Trailing takes priority - it provides dynamic protection vs static breakeven
                     should_check_breakeven = False
+                    be_sl = self._breakeven_sl(op.entry, op.side)
                     if BREAKEVEN_AT_PROFIT_PCT > 0 and not op.breakeven_set and op.last_trail_update == 0:
                         # Only check breakeven if trailing hasn't started yet (last_trail_update == 0)
                         if op.side == "buy":
-                            # LONG: Only trigger if SL still below entry
-                            should_check_breakeven = op.sl < op.entry
+                            # LONG: Only trigger if SL still below breakeven target
+                            should_check_breakeven = op.sl < be_sl
                         else:  # sell/short
-                            # SHORT: Only trigger if SL still above entry
-                            should_check_breakeven = op.sl > op.entry
+                            # SHORT: Only trigger if SL still above breakeven target
+                            should_check_breakeven = op.sl > be_sl
                     
                     if should_check_breakeven:
                         # Calculate current profit percentage
@@ -4514,9 +4543,12 @@ class Trader:
                         # Move to breakeven if profitable enough (FIRST TIME ONLY)
                         if profit_pct >= BREAKEVEN_AT_PROFIT_PCT:
                             old_sl = op.sl
-                            op.sl = op.entry
+                            op.sl = be_sl
                             op.breakeven_set = True  # v2.1: Mark as set - never reset again!
-                            op.peak_price = max(op.peak_price, last)  # Update peak for trailing continuation
+                            if op.side == "buy":
+                                op.peak_price = max(op.peak_price, last) if op.peak_price > 0 else last
+                            else:
+                                op.peak_price = min(op.peak_price, last) if op.peak_price > 0 else last
                             
                             # v2.1.3: Update SL on exchange if we have native SL order
                             if op.native_sl_id:
@@ -4525,22 +4557,22 @@ class Trader:
                                     self.ex.x.cancel_order(op.native_sl_id, op.symbol)
                                     logging.debug(f"Cancelled old SL order {op.native_sl_id} for breakeven")
                                     
-                                    # Place new SL at entry (breakeven)
-                                    sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=op.entry)
+                                    # Place new SL at breakeven (entry +/- buffer)
+                                    sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=be_sl)
                                     if sl_placed:
                                         op.native_sl_id = new_sl_id
-                                        logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {op.entry:.4f} (+{profit_pct*100:.2f}% profit) - updated on exchange")
+                                        logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} (+{profit_pct*100:.2f}% profit) - updated on exchange")
                                         self.breakeven_triggers += 1  # v2.1: Track stats
                                     else:
                                         logging.warning(f"⚠️ BREAKEVEN {op.symbol}: Failed to place new SL on exchange!")
                                 except Exception as e:
                                     logging.error(f"❌ BREAKEVEN {op.symbol}: Exchange SL update failed: {e}")
                             else:
-                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {op.entry:.4f} (+{profit_pct*100:.2f}% profit)")
+                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} (+{profit_pct*100:.2f}% profit)")
                             
                             self.breakeven_triggers += 1  # v2.1: Track stats
                             
-                            db_log("breakeven", op.symbol, op.side, op.size, last, op.tp, op.entry, 0.0, {"old_sl": old_sl, "profit_pct": profit_pct})
+                            db_log("breakeven", op.symbol, op.side, op.size, last, op.tp, be_sl, 0.0, {"old_sl": old_sl, "profit_pct": profit_pct, "buffer_pct": BREAKEVEN_BUFFER_PCT})
                     
                     # v1.8: Layered TP logic - check TP1 first
                     hit_tp1 = False
@@ -4689,25 +4721,26 @@ class Trader:
                                         
                                         # Move to breakeven after TP1
                                         # v2.1.9: CRITICAL - Must update on exchange, not just memory!
-                                        if BREAKEVEN_AFTER_TP1 and op.sl != op.entry:
+                                        be_sl = self._breakeven_sl(op.entry, op.side)
+                                        if BREAKEVEN_AFTER_TP1 and op.sl != be_sl:
                                             old_sl = op.sl
-                                            op.sl = op.entry
+                                            op.sl = be_sl
                                             op.breakeven_set = True  # v2.1: Mark breakeven as set
                                             
                                             # Update on exchange if native brackets
                                             if op.native_sl_id:
                                                 try:
                                                     self.ex.x.cancel_order(op.native_sl_id, op.symbol)
-                                                    sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=op.entry)
+                                                    sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=be_sl)
                                                     if sl_placed:
                                                         op.native_sl_id = new_sl_id
-                                                        logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {op.entry:.4f} after TP1 - updated on exchange")
+                                                        logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} after TP1 - updated on exchange")
                                                     else:
                                                         logging.warning(f"⚠️ BREAKEVEN {op.symbol}: Failed to update on exchange after TP1")
                                                 except Exception as e:
                                                     logging.error(f"❌ BREAKEVEN {op.symbol}: Exchange update failed after TP1: {e}")
                                             else:
-                                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to entry {op.entry:.4f} after TP1")
+                                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl:.4f} after TP1")
                                     except Exception as e:
                                         logging.error(f"TP1 partial close failed for {op.symbol}: {e}")
                                 elif close_amount < min_contract:
@@ -4717,29 +4750,30 @@ class Trader:
                                     logging.info(f"⚠️ {op.symbol} size {op.initial_size} too small for TP1 partial ({close_amount:.2f} < {min_contract}), moving to trailing")
                                     
                                     # v2.1.9: Update breakeven on exchange
-                                    if BREAKEVEN_AFTER_TP1 and op.sl != op.entry:
+                                    be_sl = self._breakeven_sl(op.entry, op.side)
+                                    if BREAKEVEN_AFTER_TP1 and op.sl != be_sl:
                                         old_sl = op.sl
-                                        op.sl = op.entry
+                                        op.sl = be_sl
                                         op.breakeven_set = True  # v2.1: Mark breakeven as set
                                         
                                         if op.native_sl_id:
                                             try:
                                                 self.ex.x.cancel_order(op.native_sl_id, op.symbol)
-                                                sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=op.entry)
+                                                sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=be_sl)
                                                 if sl_placed:
                                                     op.native_sl_id = new_sl_id
-                                                    logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {op.entry:.4f} (size too small for TP1) - updated on exchange")
+                                                    logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} (size too small for TP1) - updated on exchange")
                                             except Exception as e:
                                                 logging.error(f"❌ BREAKEVEN exchange update failed: {e}")
                                         else:
-                                            logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to entry {op.entry:.4f}")
+                                            logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl:.4f}")
                             finally:
                                 op.tp1_processing = False  # Release guard
                     
                     # v2.1: Adaptive trailing - immediate or after TP1 (configurable)
                     should_trail = True
                     if USE_LAYERED_TP and TRAIL_START_AFTER_TP1:
-                        should_trail = op.tp1_hit  # Only trail after TP1 if flag enabled
+                        should_trail = bool(op.tp1_hit or op.trailing_active)  # Trail after TP1 or timeout->trail switch
                     
                     # v2.1.8 FIX: DON'T trail losing positions! Only protect profits!
                     # Trail ONLY if position is profitable (above entry for LONG, below for SHORT)
@@ -4809,9 +4843,9 @@ class Trader:
                             if not op.breakeven_set:
                                 new_sl = min(new_sl, max_allowed_sl)
                             
-                            # CRITICAL: If breakeven was set, ensure we never go below entry
+                            # CRITICAL: If breakeven was set, ensure we never go below breakeven SL
                             if op.breakeven_set:
-                                new_sl = max(new_sl, op.entry)
+                                new_sl = max(new_sl, self._breakeven_sl(op.entry, op.side))
                         else:  # sell/short
                             # SHORT: SL above peak, should ONLY MOVE DOWN as peak lowers
                             # v2.1.9 CRITICAL: For SHORT, "improving" = lowering SL = more profit secured
@@ -4830,14 +4864,15 @@ class Trader:
                             # Peak improved = went down (less than old peak)
                             if op.peak_price < old_peak:  # Peak improved (went down)
                                 new_sl = min(op.sl, new_sl_candidate)  # Lower SL (protect more profit)
-                                # v2.1.10: Ensure SL stays at least 0.5% above entry
-                                new_sl = max(new_sl, min_allowed_sl)
+                                # v2.1.10: Ensure SL stays at least 0.5% above entry (unless breakeven set)
+                                if not op.breakeven_set:
+                                    new_sl = max(new_sl, min_allowed_sl)
                             else:  # Peak didn't improve (price went back up)
                                 new_sl = op.sl  # Keep current SL (don't change)
                             
-                            # CRITICAL: If breakeven was set, ensure we never go above entry
+                            # CRITICAL: If breakeven was set, ensure we never go above breakeven SL
                             if op.breakeven_set:
-                                new_sl = min(new_sl, op.entry)
+                                new_sl = min(new_sl, self._breakeven_sl(op.entry, op.side))
                         
                         logging.debug(f"TRAIL CHECK {op.symbol}: peak={op.peak_price:.4f}, current_sl={op.sl:.4f}, new_sl={new_sl:.4f}, changed={new_sl != op.sl}")
                         
@@ -4884,9 +4919,10 @@ class Trader:
 
                         be_level = op.entry + BREAKEVEN_ARM_ATR * a if op.side == "buy" else op.entry - BREAKEVEN_ARM_ATR * a
                         if (last >= be_level and op.side == "buy") or (last <= be_level and op.side == "sell"):
-                            if op.sl != op.entry:
-                                logging.info(f"BE ARM {op.symbol}: move SL -> {op.entry}")
-                            op.sl = op.entry
+                            be_sl = self._breakeven_sl(op.entry, op.side)
+                            if op.sl != be_sl:
+                                logging.info(f"BE ARM {op.symbol}: move SL -> {be_sl}")
+                            op.sl = be_sl
                             op.breakeven_set = True  # v2.1: Mark breakeven as set
 
                         if ((last >= op.entry + TRAIL_ARM_ATR * a and op.side == "buy") or
@@ -5079,8 +5115,13 @@ class Trader:
                             if op.symbol in self.symbol_stats:
                                 self.symbol_stats[op.symbol].record_trade(pnl)
                             
-                            # v1.6.7: Track losses and wins, handle recovery mode
-                            if pnl < -0.001:  # True loss (with 0.1 cent tolerance for rounding)
+                            # v1.6.7 / Pakiet 3: Track losses and wins; BE/scratch exits are neutral
+                            is_be_scratch = self._is_breakeven_scratch_exit(
+                                op, pnl, notional=abs(op.size * last * cs)
+                            )
+                            if is_be_scratch:
+                                logging.info(f"➖ BREAKEVEN/SCRATCH {op.symbol}: PnL={pnl:+.4f} USD (streak_losses unchanged={self.streak_losses})")
+                            elif pnl < -0.001:  # True loss (with 0.1 cent tolerance for rounding)
                                 self.streak_losses += 1
                                 # Decrement recovery attempts if in recovery mode
                                 if self.recovery_mode and self.recovery_trades_remaining > 0:
@@ -5093,7 +5134,6 @@ class Trader:
                                     logging.info(f"✅ RECOVERY SUCCESSFUL: Win after {MAX_CONSEC_LOSSES} losses - streak reset")
                                     self.recovery_mode = False
                                     self.recovery_trades_remaining = 0
-                            # else: break-even ($0.00) - don't change streak
                             
                             # v2.0: COOLDOWN BUG FIX - record close time (not cooldown end time!)
                             self.symbol_last_close_time[op.symbol] = time.time()
@@ -5105,8 +5145,14 @@ class Trader:
                         # fix/reconcile-allocator: release adaptive slot/capital on exchange-side close!
                         if self.adaptive and ADAPTIVE_MODULE_AVAILABLE:
                             if (not is_remnant) or (op.symbol in self.adaptive.capital_allocator.positions):
+                                _rec_is_be = self._is_breakeven_scratch_exit(
+                                    op, pnl, notional=abs(op.size * last * cs)
+                                )
                                 try:
-                                    self.adaptive.record_trade_close(op.symbol, pnl, pnl > 0)
+                                    try:
+                                        self.adaptive.record_trade_close(op.symbol, pnl, pnl > 0.001, is_breakeven=_rec_is_be)
+                                    except TypeError:
+                                        self.adaptive.record_trade_close(op.symbol, pnl, pnl > 0.001)
                                 except Exception as _ad_err:
                                     logging.error(f"RECONCILE adaptive record_trade_close failed for {op.symbol}: {_ad_err}")
                         

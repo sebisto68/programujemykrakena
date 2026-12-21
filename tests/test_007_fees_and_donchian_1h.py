@@ -81,6 +81,69 @@ def test_filter_event_throttling(monkeypatch):
     assert tr._should_log_filter_event("volume_filter", "ATOM/USD:USD", now=t0 + 3600) is True
 
 
+def test_hours_filter_db_log_throttled(monkeypatch):
+    tr = bot.Trader.__new__(bot.Trader)
+    tr.emergency_mode = False
+    tr.open = {}
+    tr.cooldown_until = 0.0
+    tr.symbol_last_close_time = {}
+    tr.symbol_trade_count_daily = {}
+    tr.last_trade_time = 0.0
+    tr.last_testnet_fallback_ts = 0.0
+    tr.last_equity_warning_ts = 0.0
+    tr.pnl_today = 0.0
+    tr.streak_losses = 0
+    tr._loss_guard_logged_active = False
+    tr.recovery_mode = False
+    tr.recovery_trades_remaining = 0
+    tr._filter_db_log_last = {}
+    tr._already_open_on = lambda sym: False
+    tr.is_symbol_trading_hour = lambda sym: False
+
+    class _DummyEx:
+        def fetch_balance_usd(self):
+            return 1000.0, {}
+
+    tr.ex = _DummyEx()
+
+    now_box = [10_000.0]
+    monkeypatch.setattr(bot.time, "time", lambda: now_box[0])
+    monkeypatch.setattr(bot, "FILTER_DB_LOG_THROTTLE_SEC", 3600)
+
+    logged = []
+    monkeypatch.setattr(
+        bot,
+        "db_log",
+        lambda event, sym="", *args, **kwargs: logged.append((event, sym, args, kwargs)),
+    )
+
+    # First call outside trading hours logs once
+    assert tr.can_open_more("ENA/USD:USD") is False
+    assert len(logged) == 1
+    assert logged[0][0] == "hours_filter"
+    assert logged[0][1] == "ENA/USD:USD"
+    assert logged[0][2][-1] == {"reason": "outside_trading_hours", "throttled_sec": 3600}
+
+    # Repeated calls within throttle window are suppressed
+    now_box[0] = 10_015.0
+    assert tr.can_open_more("ENA/USD:USD") is False
+    now_box[0] = 13_599.0
+    assert tr.can_open_more("ENA/USD:USD") is False
+    assert len(logged) == 1
+
+    # Different symbol within the same window logs independently once
+    assert tr.can_open_more("NEAR/USD:USD") is False
+    assert tr.can_open_more("NEAR/USD:USD") is False
+    assert len(logged) == 2
+    assert logged[1][1] == "NEAR/USD:USD"
+
+    # Once throttle window elapses, original symbol logs again
+    now_box[0] = 13_600.0
+    assert tr.can_open_more("ENA/USD:USD") is False
+    assert len(logged) == 3
+    assert logged[2][1] == "ENA/USD:USD"
+
+
 def test_http_503_detection_and_bounded_backoff():
     assert bot.is_http_503_error(ccxt.ExchangeNotAvailable("503 Service Unavailable")) is True
     assert bot.is_http_503_error(RuntimeError("No server is available to handle this request")) is True
