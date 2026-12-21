@@ -169,3 +169,70 @@ def test_signal_matches_backtest_logic():
     assert s and s["dir"] == 1
     sl, tp, sp = strategy.brackets(100.0, 1, 2.0, 2.0, 3.0)
     assert (sl, tp) == (96.0, 112.0) and sp == pytest.approx(0.04)
+
+
+# ---------- fetch_tickers NetworkError retry ----------
+def test_step_fetch_tickers_retries_and_recovers(monkeypatch, tmp_path):
+    from ccxt.base.errors import NetworkError
+    from td_bot import main as M
+    from td_bot.broker import PaperBroker
+
+    c = cfg()
+    c.log_dir = str(tmp_path)
+    c.state_dir = str(tmp_path)
+
+    class FlakyEx:
+        markets = {"ZEC/USD:USD": {"active": True, "swap": True}}
+        def __init__(self):
+            self.calls = 0
+        def fetch_tickers(self, syms):
+            self.calls += 1
+            if self.calls <= 3:
+                raise NetworkError(f"transient timeout #{self.calls}")
+            return {"ZEC/USD:USD": {"last": 50.0}}
+        def fetch_ohlcv(self, *a, **kw):
+            return []
+
+    sleeps = []
+    monkeypatch.setattr(M.time, "sleep", lambda s: sleeps.append(s))
+
+    ex = FlakyEx()
+    bot = M.Bot(c, ex, PaperBroker(c), str(tmp_path / "state.json"))
+    now_ms = 1_700_000_000_000
+    bot.step(now_ms=now_ms)
+
+    assert ex.calls == 4
+    assert sleeps == [1, 2, 4]
+    assert bot.st.get("heartbeat") is not None
+
+
+def test_step_fetch_tickers_exhausted_skips_iteration_with_warning(monkeypatch, tmp_path, caplog):
+    import logging
+    from ccxt.base.errors import NetworkError
+    from td_bot import main as M
+    from td_bot.broker import PaperBroker
+
+    c = cfg()
+    c.log_dir = str(tmp_path)
+    c.state_dir = str(tmp_path)
+
+    class BrokenEx:
+        markets = {"ZEC/USD:USD": {"active": True, "swap": True}}
+        def __init__(self):
+            self.calls = 0
+        def fetch_tickers(self, syms):
+            self.calls += 1
+            raise NetworkError("connection reset")
+
+    sleeps = []
+    monkeypatch.setattr(M.time, "sleep", lambda s: sleeps.append(s))
+
+    ex = BrokenEx()
+    bot = M.Bot(c, ex, PaperBroker(c), str(tmp_path / "state.json"))
+    with caplog.at_level(logging.WARNING, logger="tdbot"):
+        bot.step(now_ms=1_700_000_000_000)
+
+    assert ex.calls == 4
+    assert sleeps == [1, 2, 4]
+    assert bot.st.get("heartbeat") is None
+    assert any(r.levelno == logging.WARNING and "skipping iteration" in r.message for r in caplog.records)
