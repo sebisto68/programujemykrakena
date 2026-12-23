@@ -212,11 +212,16 @@ TRAILING_MIN_PROFIT_PCT = getenv_num("TRAILING_MIN_PROFIT_PCT", 0.003)  # v2.1.8
 BREAKEVEN_AFTER_TP1 = getenv_bool("BREAKEVEN_AFTER_TP1", True)  # Move SL to breakeven after TP1
 
 # v1.8.1: Emergency SL on exchange (safety net if bot crashes offline)
-EMERGENCY_SL_MULTIPLIER = getenv_num("EMERGENCY_SL_MULTIPLIER", 3.0)  # Wide SL backup (3x normal distance)
-NATIVE_SL_SYNC_ENABLED        = getenv_bool("NATIVE_SL_SYNC_ENABLED", True)      # Sync Kraken reduceOnly SL with bot SL
-NATIVE_SL_SYNC_MIN_INTERVAL_S = getenv_int("NATIVE_SL_SYNC_MIN_INTERVAL_S", 30)  # Min seconds between trailing SL edits per symbol
+EMERGENCY_SL_MULTIPLIER       = getenv_num("EMERGENCY_SL_MULTIPLIER", 2.5)          # Wide SL backup (unified 2.5x default)
+NATIVE_SL_SYNC_ENABLED        = getenv_bool("NATIVE_SL_SYNC_ENABLED", False)        # Opt-in catastrophic native SL sync (default False)
+NATIVE_SL_BUFFER_PCT          = getenv_num("NATIVE_SL_BUFFER_PCT", 0.003)           # Catastrophic buffer beyond bot SL (0.30%)
+NATIVE_SL_MIN_DIST_MULT       = getenv_num("NATIVE_SL_MIN_DIST_MULT", 1.25)         # Min 1.25x bot SL distance from entry for native stop
+NATIVE_SL_TRIGGER             = getenv_str("NATIVE_SL_TRIGGER", "mark")             # Mark-price trigger on Kraken Futures (reduces wick stops)
+NATIVE_SL_CLIENT_ORDER_PREFIX = "v20nsl-"                                           # Tag prefix to identify & reuse bot native SL orders
+NATIVE_SL_SYNC_MIN_INTERVAL_S = getenv_int("NATIVE_SL_SYNC_MIN_INTERVAL_S", 30)     # Min seconds between trailing SL edits per symbol
 NATIVE_SL_SYNC_MIN_DELTA_PCT  = getenv_num("NATIVE_SL_SYNC_MIN_DELTA_PCT", 0.0005)  # Min 0.05% SL move before editing exchange stop
-CCXT_TIMEOUT_MS               = getenv_int("CCXT_TIMEOUT_MS", 30000)             # HTTP timeout (ms) for ccxt exchange calls
+CCXT_TIMEOUT_MS               = getenv_int("CCXT_TIMEOUT_MS", 30000)                # HTTP timeout (ms) for ccxt exchange calls
+BOT_PID_FILE                  = getenv_str("BOT_PID_FILE", "bot.pid")               # PID file written at startup for external watchdog
 
 # Loss guard
 MAX_CONSEC_LOSSES   = getenv_int("MAX_CONSECUTIVE_LOSSES", 3)
@@ -1211,12 +1216,37 @@ class Exchange:
         price, _ = self.get_fill_info(sym, order, fallback_price)
         return price
 
-    def try_native_brackets(self, sym: str, side: str, amount: float, tp: float = None, sl: float = None) -> Tuple[bool, str, str]:
-        """v1.9.0: Place native brackets and return (success, tp_order_id, sl_order_id)
-        Returns: (True/False, tp_id, sl_id) for tracking
+    def verify_order_open(self, sym: str, order_id: str) -> bool:
+        """F1: Verify a specific order_id is present in exchange open orders (not just a count)."""
+        if not order_id:
+            return False
+        try:
+            orders = self.x.fetch_open_orders(sym)
+        except Exception as e:
+            logging.warning(f"⚠️ verify_order_open({sym}, {order_id}) failed: {e}")
+            return False
+        target = str(order_id)
+        for o in orders or []:
+            if isinstance(o, dict) and str(o.get("id", "")) == target:
+                return True
+        return False
+
+    def try_native_brackets(
+        self,
+        sym: str,
+        side: str,
+        amount: float,
+        tp: float = None,
+        sl: float = None,
+        sl_trigger: Optional[str] = None,
+        client_order_id: Optional[str] = None,
+    ) -> Tuple[bool, str, str]:
+        """v1.9.0 / QRM-7: Place native brackets and return (success, tp_order_id, sl_order_id).
+        Verifies specific placed order IDs exist in open orders (F1).
         """
         opp = "sell" if side == "buy" else "buy"
         amt = self._round_amount(sym, amount)
+        trig = sl_trigger or STOP_TRIGGER
         
         tp_id = ""
         sl_id = ""
@@ -1224,10 +1254,11 @@ class Exchange:
 
         # Try SL first (more critical)
         if sl is not None:
+            base_extra: Dict[str, Any] = {"clientOrderId": client_order_id} if client_order_id else {}
             sl_attempts: List[Tuple[str, Dict[str, Any]]] = [
-                ("stop",       {"stopPrice": float(sl), "reduceOnly": True, "trigger": STOP_TRIGGER}),
-                ("stop",       {"triggerPrice": float(sl), "reduceOnly": True, "trigger": STOP_TRIGGER}),
-                ("stop_loss",  {"triggerPrice": float(sl), "reduceOnly": True})
+                ("stop",       {"stopPrice": float(sl), "reduceOnly": True, "trigger": trig, **base_extra}),
+                ("stop",       {"triggerPrice": float(sl), "reduceOnly": True, "trigger": trig, **base_extra}),
+                ("stop_loss",  {"triggerPrice": float(sl), "reduceOnly": True, **base_extra})
             ]
             for typ, params in sl_attempts:
                 try:
@@ -1266,19 +1297,29 @@ class Exchange:
         if sl is not None: expected += 1
         
         if placed_count >= expected:
-            # Double-check with count_reduce_only_triggers
+            # F1: Verify specific order IDs exist in open orders (never rely only on trigger count)
             try:
                 time.sleep(0.1)  # Let exchange register orders
+                if sl is not None and sl_id:
+                    if not self.verify_order_open(sym, sl_id):
+                        logging.warning(f"⚠️ Native SL {sl_id} not found in open orders for {sym} - treating placement as failed")
+                        return (False, tp_id, "")
+                if tp is not None and tp_id:
+                    if not self.verify_order_open(sym, tp_id):
+                        logging.warning(f"⚠️ Native TP {tp_id} not found in open orders for {sym}")
+                        return (False, "", sl_id)
+                if (sl is None or sl_id) and (tp is None or tp_id):
+                    logging.info(f"✅ Native brackets verified by order ID: tp={tp_id or '-'} sl={sl_id or '-'}")
+                    return (True, tp_id, sl_id)
                 actual_count = self.count_reduce_only_triggers(sym)
                 if actual_count >= expected:
                     logging.info(f"✅ Native brackets verified: {actual_count}/{expected} triggers active")
                     return (True, tp_id, sl_id)
-                else:
-                    logging.warning(f"⚠️ Native bracket mismatch: placed {placed_count}, found {actual_count}")
-                    return (False, tp_id, sl_id)
+                logging.warning(f"⚠️ Native bracket mismatch: placed {placed_count}, found {actual_count}")
+                return (False, tp_id, sl_id)
             except Exception as e:
                 logging.warning(f"Native bracket verification failed: {e}")
-                return (placed_count >= expected, tp_id, sl_id)
+                return (False, tp_id, "")
         
         return (False, tp_id, sl_id)
 
@@ -2024,8 +2065,8 @@ class Trader:
 
     @staticmethod
     def _compute_emergency_sl(entry: float, side: str, bot_sl: float) -> float:
-        """Compute wide emergency stop level (EMERGENCY_SL_MULTIPLIER x SL distance)."""
-        mult = max(1.0, float(EMERGENCY_SL_MULTIPLIER)) if EMERGENCY_SL_MULTIPLIER > 0 else 2.5
+        """F8: Single source of truth using EMERGENCY_SL_MULTIPLIER (default 2.5)."""
+        mult = max(1.0, float(EMERGENCY_SL_MULTIPLIER))
         base_dist = abs(float(bot_sl) - float(entry))
         if base_dist <= 0:
             base_dist = float(entry) * max(float(FIXED_SL_PCT), 0.005)
@@ -2033,6 +2074,29 @@ class Trader:
         if side == "buy":
             return max(1e-9, float(entry) - em_dist)
         return float(entry) + em_dist
+
+    @staticmethod
+    def _compute_buffered_native_sl(entry: float, side: str, bot_sl: float) -> float:
+        """QRM-7 Item 7: Catastrophic native SL placed beyond bot SL so software SL remains primary.
+        - Loss side of entry: distance from entry = max(bot_dist * NATIVE_SL_MIN_DIST_MULT, bot_dist + bot_sl * NATIVE_SL_BUFFER_PCT).
+        - BE / profit side of entry: bot_sl shifted away from market by NATIVE_SL_BUFFER_PCT.
+        """
+        buf = max(0.0, float(NATIVE_SL_BUFFER_PCT))
+        min_mult = max(1.0, float(NATIVE_SL_MIN_DIST_MULT))
+        entry_f = float(entry)
+        sl_f = float(bot_sl)
+        if side == "buy":
+            if sl_f < entry_f:
+                bot_dist = entry_f - sl_f
+                native_dist = max(bot_dist * min_mult, bot_dist + sl_f * buf)
+                return max(1e-9, entry_f - native_dist)
+            return max(1e-9, sl_f * (1.0 - buf))
+        else:
+            if sl_f > entry_f:
+                bot_dist = sl_f - entry_f
+                native_dist = max(bot_dist * min_mult, bot_dist + sl_f * buf)
+                return entry_f + native_dist
+            return sl_f * (1.0 + buf)
 
     @staticmethod
     def _is_valid_stop_side(side: str, stop_price: float, ref_price: float) -> bool:
@@ -2045,6 +2109,257 @@ class Trader:
             return stop_price < ref_price
         return stop_price > ref_price
 
+    @staticmethod
+    def _make_native_sl_cid(sym: str) -> str:
+        clean = "".join(ch for ch in sym.upper() if ch.isalnum())[:12]
+        return f"{NATIVE_SL_CLIENT_ORDER_PREFIX}{clean}-{int(time.time() * 1000) % 10000000}"
+
+    @staticmethod
+    def _classify_reduce_only_order(order: Dict[str, Any], pos_side: str, ref_price: float = 0.0) -> str:
+        """F2: Distinguish reduceOnly SL orders from TP orders (returns 'sl', 'tp', or 'other')."""
+        if not isinstance(order, dict):
+            return "other"
+        params = order.get("info") or {}
+        ro = order.get("reduceOnly")
+        ro = bool(ro or (isinstance(params, dict) and str(params.get("reduceOnly", "")).lower() == "true"))
+        if not ro:
+            return "other"
+        opp = "sell" if pos_side == "buy" else "buy"
+        order_side = str(order.get("side") or "").lower()
+        if order_side and order_side != opp:
+            return "other"
+        otype = str(order.get("type") or (params.get("orderType") if isinstance(params, dict) else "") or "").lower()
+        if any(k in otype for k in ("take_profit", "takeprofit", "tp")):
+            return "tp"
+        if any(k in otype for k in ("stop", "stp", "sl")):
+            return "sl"
+        px = float(order.get("stopPrice") or order.get("triggerPrice") or order.get("price") or 0.0)
+        if px > 0 and ref_price > 0:
+            if pos_side == "buy":
+                return "tp" if px > ref_price else "sl"
+            return "tp" if px < ref_price else "sl"
+        return "other"
+
+    def _verify_sl_order_open(self, sym: str, order_id: str) -> bool:
+        """F1: Confirm specific order_id is present in exchange open orders before cancelling old SL."""
+        if not order_id:
+            return False
+        if hasattr(self.ex, "verify_order_open"):
+            return bool(self.ex.verify_order_open(sym, order_id))
+        fetch_fn = getattr(getattr(self.ex, "x", None), "fetch_open_orders", None)
+        if not callable(fetch_fn):
+            return True
+        try:
+            orders = fetch_fn(sym)
+        except Exception as e:
+            logging.warning(f"⚠️ _verify_sl_order_open({sym}, {order_id}) failed: {e}")
+            return False
+        if not isinstance(orders, (list, tuple)):
+            return True
+        target = str(order_id)
+        return any(isinstance(o, dict) and str(o.get("id", "")) == target for o in orders)
+
+    def _place_sl_order(self, sym: str, side: str, size: float, sl_price: float, cid: Optional[str] = None) -> Tuple[bool, str]:
+        """Call try_native_brackets with mark trigger & clientOrderId (backward-compatible with 5-arg mocks)."""
+        try:
+            sl_placed, _, sl_id = self.ex.try_native_brackets(
+                sym, side, size, tp=None, sl=sl_price,
+                sl_trigger=NATIVE_SL_TRIGGER, client_order_id=cid,
+            )
+        except TypeError:
+            sl_placed, _, sl_id = self.ex.try_native_brackets(sym, side, size, tp=None, sl=sl_price)
+        return bool(sl_placed), str(sl_id or "")
+
+    def _enqueue_pending_cancel(self, sym: str, order_id: str) -> None:
+        """F7: Track an old SL order ID that failed to cancel so it can be retried later."""
+        if not order_id:
+            return
+        if not hasattr(self, "_pending_cancel_sl_ids"):
+            self._pending_cancel_sl_ids = {}
+        bucket = self._pending_cancel_sl_ids.setdefault(sym, [])
+        if str(order_id) not in bucket:
+            bucket.append(str(order_id))
+
+    def retry_pending_sl_cancels(self, sym: Optional[str] = None) -> int:
+        """F7: Retry cancelling any previously failed old_sl_id orders to eliminate duplicates."""
+        pending = getattr(self, "_pending_cancel_sl_ids", None)
+        if not pending:
+            return 0
+        syms = [sym] if sym else list(pending.keys())
+        cleaned = 0
+        for s in syms:
+            ids = list(pending.get(s, []))
+            if not ids:
+                continue
+            remaining = []
+            for oid in ids:
+                try:
+                    self.ex.x.cancel_order(oid, s)
+                    cleaned += 1
+                    logging.info(f"🧹 Cleaned up previously uncancelled SL order {oid} for {s}")
+                except Exception as e:
+                    err_low = str(e).lower()
+                    if any(k in err_low for k in ("not found", "unknown order", "already", "filled", "cancelled")):
+                        cleaned += 1
+                        logging.info(f"🧹 Stale SL order {oid} for {s} already gone: {e}")
+                    else:
+                        logging.warning(f"⚠️ Retry cancel failed for SL {oid} ({s}): {e}")
+                        remaining.append(oid)
+            if remaining:
+                pending[s] = remaining
+            else:
+                pending.pop(s, None)
+        return cleaned
+
+    def _cancel_native_sl(self, op: OpenPos, reason: str = "close") -> bool:
+        """F3/F4/F7: Cancel tracked native_sl_id on close, clear op.native_sl_id, and enqueue retry on error."""
+        oid = getattr(op, "native_sl_id", "") or ""
+        op.native_sl_id = ""
+        if not oid:
+            return True
+        try:
+            self.ex.x.cancel_order(oid, op.symbol)
+            logging.info(f"🧹 Cancelled native SL {oid} for {op.symbol} ({reason})")
+            return True
+        except Exception as e:
+            err_low = str(e).lower()
+            if any(k in err_low for k in ("not found", "unknown order", "already", "filled", "cancelled")):
+                logging.debug(f"Native SL {oid} for {op.symbol} already closed/cancelled ({reason}): {e}")
+                return True
+            logging.warning(f"⚠️ Failed to cancel native SL {oid} for {op.symbol} ({reason}): {e} - queued for retry")
+            self._enqueue_pending_cancel(op.symbol, oid)
+            return False
+
+    def _adopt_algo_native_sl(
+        self,
+        sym: str,
+        side: str,
+        size: float,
+        entry: float,
+        bot_sl: float,
+        last_price: float = 0.0,
+    ) -> Tuple[str, float]:
+        """F2: Safe place-new-then-cancel-old adoption SL management for ALGO mode.
+        - Distinguishes SL orders from TP orders (never mistakes TP for SL).
+        - Reuses an existing tagged SL if price/size/side already match (no duplicate stops).
+        - Respects NATIVE_SL_SYNC_ENABLED; places catastrophic buffered SL (mark trigger) with emergency fallback.
+        - Never cancels old SL orders until new SL is verified open; queues failed cancels (F7).
+        """
+        if not hasattr(self, "_native_sl_sync_meta"):
+            self._native_sl_sync_meta = {}
+        ref_price = float(last_price) if last_price and last_price > 0 else float(entry)
+        existing_sls: List[Dict[str, Any]] = []
+        existing_sl_price: Optional[float] = None
+        try:
+            open_orders = self.ex.x.fetch_open_orders(sym) or []
+            for order in open_orders:
+                if self._classify_reduce_only_order(order, side, ref_price) == "sl":
+                    existing_sls.append(order)
+                    px = float(order.get("stopPrice") or order.get("triggerPrice") or order.get("price") or 0.0)
+                    if px > 0:
+                        if existing_sl_price is None:
+                            existing_sl_price = px
+                        elif side == "buy" and px > existing_sl_price:
+                            existing_sl_price = px
+                        elif side == "sell" and px < existing_sl_price:
+                            existing_sl_price = px
+        except Exception as e:
+            logging.warning(f"⚠️ ADOPT: Could not read existing orders for {sym}: {e}")
+
+        effective_bot_sl = float(bot_sl)
+        if existing_sl_price is not None and existing_sl_price > 0:
+            if (side == "buy" and existing_sl_price > effective_bot_sl and existing_sl_price < ref_price) or (
+                side == "sell" and existing_sl_price < effective_bot_sl and existing_sl_price > ref_price
+            ):
+                effective_bot_sl = existing_sl_price
+                logging.info(f"🔄 ADOPT: Preserving better existing SL {existing_sl_price:.4f} (config: {bot_sl:.4f})")
+
+        if not NATIVE_SL_SYNC_ENABLED:
+            if existing_sls:
+                kept_id = str(existing_sls[0].get("id", ""))
+                logging.info(f"🛡️ ADOPT {sym}: NATIVE_SL_SYNC_ENABLED=False - keeping existing SL {kept_id}")
+                return kept_id, effective_bot_sl
+            em_sl = self._compute_emergency_sl(entry, side, effective_bot_sl)
+            if EMERGENCY_SL_MULTIPLIER > 0 and self._is_valid_stop_side(side, em_sl, ref_price):
+                try:
+                    ok, em_id = self._place_sl_order(sym, side, size, em_sl)
+                    if ok and em_id and self._verify_sl_order_open(sym, em_id):
+                        return em_id, effective_bot_sl
+                except Exception as e:
+                    logging.warning(f"⚠️ ADOPT {sym}: Emergency SL fallback failed: {e}")
+            return "", effective_bot_sl
+
+        target_native_sl = self._compute_buffered_native_sl(entry, side, effective_bot_sl)
+
+        for o in existing_sls:
+            cid = str(o.get("clientOrderId") or (o.get("info") or {}).get("cliOrdId") or "")
+            oid = str(o.get("id", ""))
+            px = float(o.get("stopPrice") or o.get("triggerPrice") or o.get("price") or 0.0)
+            amt = float(o.get("amount") or o.get("remaining") or 0.0)
+            if (
+                oid
+                and cid.startswith(NATIVE_SL_CLIENT_ORDER_PREFIX)
+                and self._is_valid_stop_side(side, px, ref_price)
+                and target_native_sl > 0
+                and abs(px - target_native_sl) / target_native_sl <= max(NATIVE_SL_SYNC_MIN_DELTA_PCT, 0.0005)
+                and (amt <= 0 or abs(amt - size) / max(size, 1e-9) <= 0.01)
+            ):
+                logging.info(f"♻️ ADOPT {sym}: Reusing existing tagged native SL {oid} @{px:.4f}")
+                self._native_sl_sync_meta[sym] = (time.time(), px)
+                for extra in existing_sls:
+                    ex_id = str(extra.get("id", ""))
+                    if ex_id and ex_id != oid:
+                        try:
+                            self.ex.x.cancel_order(ex_id, sym)
+                        except Exception as ce:
+                            logging.warning(f"⚠️ ADOPT {sym}: Failed to cancel duplicate SL {ex_id}: {ce}")
+                            self._enqueue_pending_cancel(sym, ex_id)
+                return oid, effective_bot_sl
+
+        new_sl_id = ""
+        placed_price = 0.0
+        if self._is_valid_stop_side(side, target_native_sl, ref_price):
+            try:
+                ok, cid_id = self._place_sl_order(sym, side, size, target_native_sl, cid=self._make_native_sl_cid(sym))
+                if ok and cid_id and self._verify_sl_order_open(sym, cid_id):
+                    new_sl_id = cid_id
+                    placed_price = target_native_sl
+            except Exception as e:
+                logging.error(f"❌ ADOPT {sym}: Buffered native SL placement failed: {e}")
+        else:
+            logging.warning(f"⚠️ ADOPT {sym}: Buffered SL {target_native_sl:.4f} on wrong side of market ({ref_price:.4f})")
+
+        if not new_sl_id and not existing_sls:
+            em_sl = self._compute_emergency_sl(entry, side, effective_bot_sl)
+            if EMERGENCY_SL_MULTIPLIER > 0 and self._is_valid_stop_side(side, em_sl, ref_price):
+                try:
+                    ok, em_id = self._place_sl_order(sym, side, size, em_sl, cid=self._make_native_sl_cid(sym))
+                    if ok and em_id and self._verify_sl_order_open(sym, em_id):
+                        new_sl_id = em_id
+                        placed_price = em_sl
+                        logging.warning(f"🛡️ ADOPT FALLBACK {sym}: Placed emergency SL @{em_sl:.4f} (ID: {em_id})")
+                except Exception as e:
+                    logging.error(f"❌ ADOPT FALLBACK {sym}: Emergency SL failed: {e}")
+
+        if new_sl_id:
+            self._native_sl_sync_meta[sym] = (time.time(), placed_price)
+            for old in existing_sls:
+                old_id = str(old.get("id", ""))
+                if old_id and old_id != new_sl_id:
+                    try:
+                        self.ex.x.cancel_order(old_id, sym)
+                        logging.info(f"🔄 ADOPT {sym}: Cancelled superseded SL {old_id} after placing {new_sl_id}")
+                    except Exception as ce:
+                        logging.warning(f"⚠️ ADOPT {sym}: Failed to cancel old SL {old_id}: {ce} - queued for retry")
+                        self._enqueue_pending_cancel(sym, old_id)
+            return new_sl_id, effective_bot_sl
+
+        if existing_sls:
+            kept_id = str(existing_sls[0].get("id", ""))
+            logging.warning(f"⚠️ ADOPT {sym}: New SL failed; existing SL {kept_id} preserved (position stays protected)")
+            return kept_id, effective_bot_sl
+        return "", effective_bot_sl
+
     def _place_initial_algo_sl(
         self,
         sym: str,
@@ -2055,33 +2370,40 @@ class Trader:
         last_price: float = 0.0,
     ) -> str:
         """Place exchange reduceOnly stop on entry in ALGO mode.
-        When NATIVE_SL_SYNC_ENABLED=True: places stop at bot_sl (with fallback to emergency_sl on failure).
-        When False: preserves legacy emergency_sl-only behavior.
+        When NATIVE_SL_SYNC_ENABLED=True: places catastrophic buffered SL (mark trigger) with emergency fallback.
+        When False (default): preserves legacy emergency_sl-only behavior.
         """
         if not hasattr(self, "_native_sl_sync_meta"):
             self._native_sl_sync_meta = {}
         ref_price = float(last_price) if last_price and last_price > 0 else float(fill_price)
         em_sl = self._compute_emergency_sl(fill_price, side, bot_sl)
 
-        if NATIVE_SL_SYNC_ENABLED and bot_sl > 0 and self._is_valid_stop_side(side, bot_sl, ref_price):
-            try:
-                sl_placed, _, sl_id = self.ex.try_native_brackets(sym, side, size, tp=None, sl=bot_sl)
-                if sl_placed and sl_id:
-                    self._native_sl_sync_meta[sym] = (time.time(), float(bot_sl))
-                    logging.info(f"🛡️ NATIVE SL placed on entry {sym}: {bot_sl:.4f} (reduceOnly, ID: {sl_id})")
-                    db_log("native_sl_sync", sym, side, size, ref_price, 0.0, bot_sl, 0.0, {
-                        "reason": "entry", "order_id": sl_id, "fallback": False,
-                    })
-                    return sl_id
-                logging.warning(f"⚠️ NATIVE SL entry placement failed for {sym} @{bot_sl:.4f} - falling back to emergency SL @{em_sl:.4f}")
-            except Exception as e:
-                logging.warning(f"⚠️ NATIVE SL entry error for {sym}: {e} - falling back to emergency SL @{em_sl:.4f}")
+        if NATIVE_SL_SYNC_ENABLED and bot_sl > 0:
+            native_sl = self._compute_buffered_native_sl(fill_price, side, bot_sl)
+            if self._is_valid_stop_side(side, native_sl, ref_price):
+                try:
+                    sl_placed, sl_id = self._place_sl_order(
+                        sym, side, size, native_sl, cid=self._make_native_sl_cid(sym)
+                    )
+                    if sl_placed and sl_id and self._verify_sl_order_open(sym, sl_id):
+                        self._native_sl_sync_meta[sym] = (time.time(), float(native_sl))
+                        logging.info(
+                            f"🛡️ NATIVE SL placed on entry {sym}: {native_sl:.4f} "
+                            f"(bot_sl={bot_sl:.4f}, trigger={NATIVE_SL_TRIGGER}, ID: {sl_id})"
+                        )
+                        db_log("native_sl_sync", sym, side, size, ref_price, 0.0, native_sl, 0.0, {
+                            "reason": "entry", "bot_sl": bot_sl, "native_sl": native_sl,
+                            "trigger": NATIVE_SL_TRIGGER, "order_id": sl_id, "fallback": False,
+                        })
+                        return sl_id
+                    logging.warning(f"⚠️ NATIVE SL entry placement/verify failed for {sym} @{native_sl:.4f} - falling back to emergency SL @{em_sl:.4f}")
+                except Exception as e:
+                    logging.warning(f"⚠️ NATIVE SL entry error for {sym}: {e} - falling back to emergency SL @{em_sl:.4f}")
 
-        # Legacy mode or fallback to emergency SL
         if EMERGENCY_SL_MULTIPLIER > 0 and self._is_valid_stop_side(side, em_sl, ref_price):
             try:
-                em_placed, _, em_id = self.ex.try_native_brackets(sym, side, size, tp=None, sl=em_sl)
-                if em_placed and em_id:
+                em_placed, em_id = self._place_sl_order(sym, side, size, em_sl)
+                if em_placed and em_id and self._verify_sl_order_open(sym, em_id):
                     self._native_sl_sync_meta[sym] = (time.time(), float(em_sl))
                     logging.info(f"🛡️ EMERGENCY SL placed on exchange {sym}: {em_sl:.4f} ({EMERGENCY_SL_MULTIPLIER}x distance) | ID: {em_id}")
                     db_log("emergency_sl", sym, side, size, fill_price, 0.0, em_sl, 0.0, {
@@ -2100,21 +2422,18 @@ class Trader:
         reason: str = "update",
         force: bool = False,
     ) -> bool:
-        """Safely synchronize Kraken reduceOnly SL order with bot SL (place-before-cancel).
-        - Validates side of market (LONG: SL < price, SHORT: SL > price).
-        - Rate-limits frequent trailing edits (NATIVE_SL_SYNC_MIN_INTERVAL_S & MIN_DELTA_PCT).
-        - Never cancels the old stop until the new stop is confirmed placed.
-        - Falls back to emergency SL if no stop exists and placing target_sl fails.
-        """
+        """Safely synchronize catastrophic Kraken reduceOnly SL with bot SL (QRM-7 hardened)."""
         if not NATIVE_SL_SYNC_ENABLED:
             return False
         if target_sl is None or float(target_sl) <= 0 or op.size <= 0:
             return False
-        target_sl = float(target_sl)
+        bot_sl = float(target_sl)
+        native_target_sl = self._compute_buffered_native_sl(op.entry, op.side, bot_sl)
         if not hasattr(self, "_native_sl_sync_meta"):
             self._native_sl_sync_meta = {}
 
-        # 1. Determine reference market price and enforce valid stop side
+        self.retry_pending_sl_cancels(op.symbol)
+
         ref_price = float(last_price) if (last_price is not None and float(last_price) > 0) else 0.0
         if ref_price <= 0:
             try:
@@ -2122,14 +2441,14 @@ class Trader:
             except Exception:
                 ref_price = 0.0
 
-        if ref_price > 0 and not self._is_valid_stop_side(op.side, target_sl, ref_price):
+        if ref_price > 0 and not self._is_valid_stop_side(op.side, native_target_sl, ref_price):
             logging.warning(
                 f"⚠️ NATIVE SL SYNC REJECTED ({reason}) {op.symbol}: "
-                f"target_sl={target_sl:.4f} on wrong side of market (side={op.side}, price={ref_price:.4f}) - keeping existing stop"
+                f"native_sl={native_target_sl:.4f} (bot_sl={bot_sl:.4f}) on wrong side of market "
+                f"(side={op.side}, price={ref_price:.4f}) - keeping existing stop"
             )
             return False
 
-        # 2. Rate limit & min-delta check (bypassed when force=True or when no stop exists yet)
         now_ts = time.time()
         old_sl_id = op.native_sl_id or ""
         last_sync_ts, last_synced_sl = self._native_sl_sync_meta.get(op.symbol, (0.0, 0.0))
@@ -2140,58 +2459,66 @@ class Trader:
                 )
                 return False
             if last_synced_sl > 0 and NATIVE_SL_SYNC_MIN_DELTA_PCT > 0:
-                rel_delta = abs(target_sl - last_synced_sl) / last_synced_sl
+                rel_delta = abs(native_target_sl - last_synced_sl) / last_synced_sl
                 if rel_delta < NATIVE_SL_SYNC_MIN_DELTA_PCT:
                     logging.debug(
                         f"⏳ NATIVE SL SYNC delta too small {op.symbol} ({rel_delta*100:.4f}% < {NATIVE_SL_SYNC_MIN_DELTA_PCT*100:.4f}%)"
                     )
                     return False
 
-        # 3. Place-before-cancel: place new reduceOnly stop FIRST so position is never unprotected
         try:
-            sl_placed, _, new_sl_id = self.ex.try_native_brackets(
-                op.symbol, op.side, op.size, tp=None, sl=target_sl
+            sl_placed, new_sl_id = self._place_sl_order(
+                op.symbol, op.side, op.size, native_target_sl, cid=self._make_native_sl_cid(op.symbol)
             )
         except Exception as e:
-            logging.error(f"❌ NATIVE SL SYNC ({reason}) {op.symbol}: failed to place stop @{target_sl:.4f}: {e}")
+            logging.error(f"❌ NATIVE SL SYNC ({reason}) {op.symbol}: failed to place stop @{native_target_sl:.4f}: {e}")
             sl_placed, new_sl_id = False, ""
 
-        if sl_placed and new_sl_id:
+        verified = bool(sl_placed and new_sl_id and self._verify_sl_order_open(op.symbol, new_sl_id))
+        if verified:
             op.native_sl_id = new_sl_id
-            self._native_sl_sync_meta[op.symbol] = (now_ts, target_sl)
+            self._native_sl_sync_meta[op.symbol] = (now_ts, native_target_sl)
             if old_sl_id and old_sl_id != new_sl_id:
                 try:
                     self.ex.x.cancel_order(old_sl_id, op.symbol)
                     logging.debug(f"Cancelled superseded SL order {old_sl_id} for {op.symbol}")
                 except Exception as cancel_err:
-                    logging.warning(f"⚠️ Failed to cancel old SL {old_sl_id} for {op.symbol} after placing {new_sl_id}: {cancel_err}")
-            logging.info(f"✅ NATIVE SL SYNC ({reason}) {op.symbol}: stop @{target_sl:.4f} (ID: {new_sl_id})")
-            db_log("native_sl_sync", op.symbol, op.side, op.size, ref_price, op.tp, target_sl, 0.0, {
-                "reason": reason, "old_sl_id": old_sl_id, "new_sl_id": new_sl_id, "fallback": False,
+                    logging.warning(
+                        f"⚠️ Failed to cancel old SL {old_sl_id} for {op.symbol} after placing {new_sl_id}: "
+                        f"{cancel_err} - queued for retry"
+                    )
+                    self._enqueue_pending_cancel(op.symbol, old_sl_id)
+            logging.info(
+                f"✅ NATIVE SL SYNC ({reason}) {op.symbol}: stop @{native_target_sl:.4f} "
+                f"(bot_sl={bot_sl:.4f}, size={op.size}, trigger={NATIVE_SL_TRIGGER}, ID: {new_sl_id})"
+            )
+            db_log("native_sl_sync", op.symbol, op.side, op.size, ref_price, op.tp, native_target_sl, 0.0, {
+                "reason": reason, "bot_sl": bot_sl, "native_sl": native_target_sl,
+                "trigger": NATIVE_SL_TRIGGER, "old_sl_id": old_sl_id, "new_sl_id": new_sl_id, "fallback": False,
             })
             return True
 
-        # 4. Placement failed: keep old stop if present, else fall back to emergency SL
         if old_sl_id:
             logging.warning(
-                f"⚠️ NATIVE SL SYNC ({reason}) {op.symbol}: new stop @{target_sl:.4f} failed; existing stop {old_sl_id} preserved"
+                f"⚠️ NATIVE SL SYNC ({reason}) {op.symbol}: new stop @{native_target_sl:.4f} not verified open; "
+                f"existing stop {old_sl_id} preserved"
             )
             return False
 
-        em_sl = self._compute_emergency_sl(op.entry, op.side, target_sl)
+        em_sl = self._compute_emergency_sl(op.entry, op.side, bot_sl)
         if EMERGENCY_SL_MULTIPLIER > 0 and self._is_valid_stop_side(op.side, em_sl, ref_price):
             try:
-                em_placed, _, em_id = self.ex.try_native_brackets(
-                    op.symbol, op.side, op.size, tp=None, sl=em_sl
+                em_placed, em_id = self._place_sl_order(
+                    op.symbol, op.side, op.size, em_sl, cid=self._make_native_sl_cid(op.symbol)
                 )
-                if em_placed and em_id:
+                if em_placed and em_id and self._verify_sl_order_open(op.symbol, em_id):
                     op.native_sl_id = em_id
                     self._native_sl_sync_meta[op.symbol] = (now_ts, em_sl)
                     logging.warning(
                         f"🛡️ NATIVE SL FALLBACK ({reason}) {op.symbol}: placed emergency SL @{em_sl:.4f} (ID: {em_id})"
                     )
                     db_log("native_sl_fallback", op.symbol, op.side, op.size, ref_price, op.tp, em_sl, 0.0, {
-                        "reason": reason, "target_sl": target_sl, "emergency_sl": em_sl, "order_id": em_id,
+                        "reason": reason, "bot_sl": bot_sl, "emergency_sl": em_sl, "order_id": em_id,
                     })
             except Exception as em_err:
                 logging.error(f"❌ NATIVE SL FALLBACK failed for {op.symbol}: {em_err}")
@@ -2649,40 +2976,14 @@ class Trader:
         native_tp_id = ""
         native_sl_id = ""
 
-        # v2.1.3: For ALGO mode - cancel existing brackets and enable algo management
+        # F2: Safe place-new-then-cancel-old adoption SL management for ALGO mode
         if BRACKET_MODE.lower() == "algo":
-            # Cancel all existing brackets on adopted position
-            try:
-                open_orders = self.ex.x.fetch_open_orders(sym)
-                cancelled_count = 0
-                for order in open_orders:
-                    params = order.get("info") or {}
-                    ro = order.get("reduceOnly")
-                    ro = bool(ro or (isinstance(params, dict) and str(params.get("reduceOnly", "")).lower() == "true"))
-                    if ro:  # Cancel all reduce-only orders (brackets)
-                        try:
-                            self.ex.x.cancel_order(order.get('id'), sym)
-                            cancelled_count += 1
-                        except Exception:
-                            pass
-                
-                if cancelled_count > 0:
-                    logging.info(f"🔄 ADOPT: Cancelled {cancelled_count} existing bracket(s) for {sym}")
-            except Exception:
-                pass  # Silent fail - proceed anyway
-            
-            # v2.1.3: Add NORMAL SL (not emergency) for adopted positions in algo mode
-            # This provides protection while allowing algo trailing
-            try:
-                sl_placed, _, native_sl_id = self.ex.try_native_brackets(sym, side, size, tp=None, sl=sl)
-                if sl_placed:
-                    logging.info(f"🛡️ ALGO SL placed for {sym}: {sl:.4f} ({FIXED_SL_PCT*100:.2f}%) - will be trailed by bot")
-                    db_log("adopt_algo_sl", sym, side, size, entry, tp, sl, 0.0, {"sl": sl, "sl_pct": FIXED_SL_PCT})
-                else:
-                    logging.warning(f"⚠️ ADOPTED {sym}: SL placement FAILED - position UNPROTECTED!")
-            except Exception as e:
-                logging.error(f"❌ ADOPTED {sym}: SL placement failed: {e} - position UNPROTECTED!")
-            
+            adopt_last = self.ex.fetch_last_price(sym) or entry
+            native_sl_id, sl = self._adopt_algo_native_sl(sym, side, size, entry, sl, last_price=adopt_last)
+            if native_sl_id:
+                db_log("adopt_algo_sl", sym, side, size, entry, tp, sl, 0.0, {"sl": sl, "sl_id": native_sl_id})
+            else:
+                logging.warning(f"⚠️ ADOPTED {sym}: No exchange SL active after adoption!")
             native_ok = False  # Enable algo trailing
             logging.info(f"🤖 ALGO MANAGEMENT enabled for {sym} - trailing TP/SL active")
         elif BRACKET_MODE.lower() in ("native", "exchange"):
@@ -3137,73 +3438,12 @@ class Trader:
             adopted_native_sl_id = ""  # v2.1.10: Save SL ID for ALGO mode adoption
             
             if BRACKET_MODE.lower() == "algo":
-                # v2.1.7 FIX: Read existing SL BEFORE cancelling to preserve trailing progress
-                try:
-                    open_orders = self.ex.x.fetch_open_orders(sym)
-                    for order in open_orders:
-                        params = order.get("info") or {}
-                        ro = order.get("reduceOnly")
-                        ro = bool(ro or (isinstance(params, dict) and str(params.get("reduceOnly", "")).lower() == "true"))
-                        if ro:  # This is a bracket order (SL or TP)
-                            order_side = order.get("side", "").lower()
-                            # SL order has opposite side to position
-                            is_sl_order = (side == "buy" and order_side == "sell") or (side == "sell" and order_side == "buy")
-                            if is_sl_order:
-                                existing_sl_price = float(order.get("stopPrice") or order.get("triggerPrice") or order.get("price") or 0)
-                                if existing_sl_price > 0:
-                                    logging.info(f"📊 ADOPT: Found existing SL order for {sym}: ${existing_sl_price:.4f}")
-                                    break
-                except Exception as e:
-                    logging.warning(f"⚠️ ADOPT: Could not read existing orders for {sym}: {e}")
-                
-                # Cancel all existing brackets on adopted position
-                try:
-                    open_orders = self.ex.x.fetch_open_orders(sym)
-                    cancelled_count = 0
-                    for order in open_orders:
-                        params = order.get("info") or {}
-                        ro = order.get("reduceOnly")
-                        ro = bool(ro or (isinstance(params, dict) and str(params.get("reduceOnly", "")).lower() == "true"))
-                        if ro:  # Cancel all reduce-only orders (brackets)
-                            try:
-                                self.ex.x.cancel_order(order.get('id'), sym)
-                                cancelled_count += 1
-                            except Exception:
-                                pass
-                    
-                    if cancelled_count > 0:
-                        logging.info(f"🔄 ADOPT: Cancelled {cancelled_count} existing bracket(s) for {sym}")
-                except Exception:
-                    pass  # Silent fail - proceed anyway
-                
-                # v2.1.7 FIX: Use existing SL if it's better than config SL (trailing was active)
-                # v2.1.10 FIX: Also check existing_sl_price > 0 to avoid using invalid 0.0 value
-                sl_to_place = sl  # Default: config SL
-                if existing_sl_price is not None and existing_sl_price > 0:
-                    if side == "buy" and existing_sl_price > sl:
-                        # Existing SL is higher (better protection) - use it!
-                        sl_to_place = existing_sl_price
-                        logging.info(f"🔄 ADOPT: Preserving better trailing SL ${existing_sl_price:.4f} (config: ${sl:.4f})")
-                    elif side == "sell" and existing_sl_price < sl:
-                        # Existing SL is lower (better protection) - use it!
-                        sl_to_place = existing_sl_price
-                        logging.info(f"🔄 ADOPT: Preserving better trailing SL ${existing_sl_price:.4f} (config: ${sl:.4f})")
-                
-                # Update sl variable for position tracking
-                sl = sl_to_place
-                
-                # v2.1.3: Add NORMAL SL (not emergency) for adopted positions in algo mode
-                # This provides protection while allowing algo trailing
-                try:
-                    sl_placed, _, adopted_native_sl_id = self.ex.try_native_brackets(sym, side, amt, tp=None, sl=sl)
-                    if sl_placed:
-                        logging.info(f"🛡️ ALGO SL placed for {sym}: {sl:.4f} ({FIXED_SL_PCT*100:.2f}%) - will be trailed by bot (ID: {adopted_native_sl_id})")
-                        db_log("adopt_algo_sl", sym, side, amt, entry, tp, sl, 0.0, {"sl": sl, "sl_pct": FIXED_SL_PCT, "sl_id": adopted_native_sl_id})
-                    else:
-                        logging.warning(f"⚠️ ADOPTED {sym}: SL placement FAILED - position UNPROTECTED!")
-                except Exception as e:
-                    logging.error(f"❌ ADOPTED {sym}: SL placement failed: {e} - position UNPROTECTED!")
-                
+                # F2: Place-new-then-cancel-old adoption SL (distinguishes SL vs TP, reuses tagged stop, fallback)
+                adopted_native_sl_id, sl = self._adopt_algo_native_sl(sym, side, amt, entry, sl, last_price=last)
+                if adopted_native_sl_id:
+                    db_log("adopt_algo_sl", sym, side, amt, entry, tp, sl, 0.0, {"sl": sl, "sl_id": adopted_native_sl_id})
+                else:
+                    logging.warning(f"⚠️ ADOPTED {sym}: No exchange SL active after adoption!")
                 native_brackets = False  # Enable algo trailing
                 logging.info(f"🤖 ALGO MANAGEMENT enabled for {sym} - trailing TP/SL active")
             elif BRACKET_MODE.lower() in ("native", "exchange"):
@@ -4343,6 +4583,8 @@ class Trader:
                     except TypeError:
                         self.adaptive.record_trade_close(op.symbol, pnl, is_win)
             
+            # F3/F4: Cancel tracked native SL on full close and clear native_sl_id
+            self._cancel_native_sl(op, reason="close_all")
             # v1.9.2: Only remove from memory if close succeeded
             self.open.pop(pid, None)
         except Exception as e:
@@ -4368,6 +4610,8 @@ class Trader:
                 logging.warning(f"Bracket watchdog failed {op.symbol}: {e}")
 
     def manage(self) -> None:
+        # F7: Clean up any previously failed old_sl_id cancellations
+        self.retry_pending_sl_cancels()
         # v2.0: Update market regime (based on BTC)
         if self.adaptive and ADAPTIVE_MODULE_AVAILABLE:
             try:
@@ -4648,11 +4892,13 @@ class Trader:
                                     old_sl = op.sl
                                     op.sl = be_sl
                                     op.breakeven_set = True  # v2.1: Mark breakeven as set
-                                    
                                     if self.sync_native_sl(op, be_sl, last_price=last, reason="adopted_tp1_be", force=True):
                                         logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} after adopted TP1 - updated on exchange")
                                     else:
                                         logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl:.4f} after adopted TP1")
+                                else:
+                                    # F3: op.size shrank -> always resize native SL even when sl == be_sl or BREAKEVEN_AFTER_TP1=False
+                                    self.sync_native_sl(op, op.sl, last_price=last, reason="adopted_tp1_size_sync", force=True)
                             except Exception as e:
                                 logging.error(f"Adopted TP1 partial close failed for {op.symbol}: {e}")
                         elif close_amount < min_contract:
@@ -4830,8 +5076,10 @@ class Trader:
                                                         # Don't release guard - will retry next cycle if 60s passed
                                                         break
                                                 else:
-                                                    # Position fully closed
+                                                    # Position fully closed -> F3/F4: cancel & clear native_sl_id
                                                     logging.info(f"✅ TP1 FULL CLOSE {op.symbol}: Position closed completely")
+                                                    op.size = 0.0
+                                                    self._cancel_native_sl(op, reason="tp1_full_close")
                                                     op.tp1_hit = True
                                                     op.tp1_processing = False
                                                     order_filled = True
@@ -4855,16 +5103,19 @@ class Trader:
                                         
                                         # Move to breakeven after TP1
                                         # v2.1.9: CRITICAL - Must update on exchange, not just memory!
-                                        be_sl = self._breakeven_sl(op.entry, op.side)
-                                        if BREAKEVEN_AFTER_TP1 and op.sl != be_sl:
-                                            old_sl = op.sl
-                                            op.sl = be_sl
-                                            op.breakeven_set = True  # v2.1: Mark breakeven as set
-                                            
-                                            if self.sync_native_sl(op, be_sl, last_price=last, reason="tp1_breakeven", force=True):
-                                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} after TP1 - updated on exchange")
+                                        if op.size > 0:
+                                            be_sl = self._breakeven_sl(op.entry, op.side)
+                                            if BREAKEVEN_AFTER_TP1 and op.sl != be_sl:
+                                                old_sl = op.sl
+                                                op.sl = be_sl
+                                                op.breakeven_set = True  # v2.1: Mark breakeven as set
+                                                if self.sync_native_sl(op, be_sl, last_price=last, reason="tp1_breakeven", force=True):
+                                                    logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} after TP1 - updated on exchange")
+                                                else:
+                                                    logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl:.4f} after TP1")
                                             else:
-                                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl:.4f} after TP1")
+                                                # F3: op.size shrank -> always resize native SL even when sl == be_sl or BREAKEVEN_AFTER_TP1=False
+                                                self.sync_native_sl(op, op.sl, last_price=last, reason="tp1_size_sync", force=True)
                                     except Exception as e:
                                         logging.error(f"TP1 partial close failed for {op.symbol}: {e}")
                                 elif close_amount < min_contract:
@@ -5125,6 +5376,8 @@ class Trader:
                         op.initial_size = ex_data['size']  # Update initial too
                         
                         logging.warning(f"   ✅ FORCE SYNC: Updated bot memory {op.symbol} from {old_size} to {ex_data['size']}")
+                        # F3: Sync native SL order amount to updated position size
+                        self.sync_native_sl(op, op.sl, reason="reconcile_size_sync", force=True)
                         db_log("reconcile_size_sync", op.symbol, op.side, ex_data['size'], ex_data['entry'], op.tp, op.sl, 0.0, {
                             "pid": pid,
                             "old_bot_size": old_size,
@@ -5259,7 +5512,8 @@ class Trader:
                                 except Exception as _ad_err:
                                     logging.error(f"RECONCILE adaptive record_trade_close failed for {op.symbol}: {_ad_err}")
                         
-                        # Remove from tracked positions
+                        # F3: Clear native_sl_id on exchange-side close and remove from memory
+                        op.native_sl_id = ""
                         del self.open[pid]
 
             # fix/reconcile-allocator: defensive ghost-allocation sync against tracked open positions
@@ -5393,7 +5647,32 @@ class Trader:
             logging.warning(f"Failed to export status JSON: {e}")
 
 # ---------- main ----------
+def _write_bot_pid_file(pid_path: str = BOT_PID_FILE) -> None:
+    """F5: Write current PID to bot.pid at startup so external watchdog has accurate startup grace."""
+    if not pid_path:
+        return
+    try:
+        pid = os.getpid()
+        tmp = f"{pid_path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(f"{pid}\n")
+        os.replace(tmp, pid_path)
+
+        def _cleanup_pid() -> None:
+            try:
+                if os.path.isfile(pid_path) and open(pid_path, "r", encoding="utf-8").read().strip() == str(pid):
+                    os.remove(pid_path)
+            except OSError:
+                pass
+
+        import atexit
+        atexit.register(_cleanup_pid)
+    except OSError as e:
+        logging.warning(f"⚠️ Failed to write PID file {pid_path}: {e}")
+
+
 def main():
+    _write_bot_pid_file(BOT_PID_FILE)
     logging.info(f"ENV -> mode={BOT_MODE}, testnet={USE_TESTNET}, api_key={'**' if API_KEY else '(missing)'}, budget={SESSION_BUDGET_USD:.2f}")
     logging.info(f"EMERGENCY SAFEGUARDS: max_drawdown={MAX_DRAWDOWN_PCT*100:.0f}%, close_on_shutdown={CLOSE_ALL_ON_SHUTDOWN}, max_pos_age={MAX_POSITION_AGE_HOURS:.0f}h, min_equity=${MIN_EQUITY_TO_TRADE:.0f}")
     

@@ -5,12 +5,14 @@ Checks heartbeat freshness strictly from bot_status.json (timestamp / last_heart
 iteration_count / mtime) and/or the newest bot log file mtime — NEVER from SQLite DB
 heartbeats (which are only logged while positions are open).
 
-If the heartbeat is older than max_stale_sec (default 600s = 10 min):
+Safety guarantees (QRM-7 hardened):
+- Strict process matching: escaped pattern, excludes py_compile/pytest/-c/linters,
+  and verifies process cwd or script path is inside work_dir.
+- Startup grace computed from bot.pid mtime AND/OR OS process start time (robust even
+  when bot.pid is absent).
+- Cooldown persisted to watchdog_state.json across watchdog restarts.
 - Kills ONLY the hung live_bot_v20.py process (SIGTERM, then SIGKILL after grace).
-- Lets run_bot_loop.sh restart the bot (never spawns a second instance).
-- Never closes positions, never touches exchange orders.
-- Respects STOP_LOOP, startup grace period, and post-kill cooldown.
-- Logs events and appends JSONL alert records to an alert file.
+- Never spawns a second instance, never closes positions, never touches orders.
 """
 import argparse
 import datetime as dt
@@ -18,12 +20,24 @@ import glob as glob_mod
 import json
 import logging
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
+
+
+EXCLUDED_CMD_TOKENS = (
+    "py_compile",
+    "pytest",
+    "unittest",
+    "ruff",
+    "flake8",
+    "mypy",
+)
 
 
 @dataclass
@@ -35,12 +49,17 @@ class WatchdogConfig:
     stop_file: str
     alert_file: str
     watchdog_log: str
+    state_file: str = ""
     check_interval_sec: int = 60
     max_stale_sec: int = 600
     startup_grace_sec: int = 180
     cooldown_sec: int = 300
     kill_grace_sec: int = 15
     process_pattern: str = "live_bot_v20.py"
+
+    def __post_init__(self) -> None:
+        if not self.state_file:
+            self.state_file = os.path.join(self.work_dir, "logs", "watchdog_state.json")
 
 
 def config_from_env(work_dir: Optional[str] = None) -> WatchdogConfig:
@@ -53,6 +72,7 @@ def config_from_env(work_dir: Optional[str] = None) -> WatchdogConfig:
         stop_file=os.getenv("WATCHDOG_STOP_FILE", os.path.join(base, "STOP_LOOP")),
         alert_file=os.getenv("WATCHDOG_ALERT_FILE", os.path.join(base, "logs", "watchdog_alerts.jsonl")),
         watchdog_log=os.getenv("WATCHDOG_LOG_FILE", os.path.join(base, "logs", "watchdog.log")),
+        state_file=os.getenv("WATCHDOG_STATE_FILE", os.path.join(base, "logs", "watchdog_state.json")),
         check_interval_sec=int(os.getenv("WATCHDOG_INTERVAL_SEC", "60")),
         max_stale_sec=int(os.getenv("WATCHDOG_MAX_STALE_SEC", "600")),
         startup_grace_sec=int(os.getenv("WATCHDOG_STARTUP_GRACE_SEC", "180")),
@@ -60,6 +80,71 @@ def config_from_env(work_dir: Optional[str] = None) -> WatchdogConfig:
         kill_grace_sec=int(os.getenv("WATCHDOG_KILL_GRACE_SEC", "15")),
         process_pattern=os.getenv("WATCHDOG_PROCESS_PATTERN", "live_bot_v20.py"),
     )
+
+
+def _is_within_dir(path: str, work_dir: str) -> bool:
+    if not path or not work_dir:
+        return False
+    try:
+        real_p = os.path.realpath(path)
+        real_w = os.path.realpath(work_dir)
+        return os.path.commonpath([real_p, real_w]) == real_w
+    except ValueError:
+        return False
+
+
+def is_matching_bot_process(
+    cmdline: str,
+    cwd: Optional[str],
+    work_dir: str,
+    process_pattern: str = "live_bot_v20.py",
+) -> bool:
+    """Strictly verify that a process is the real live_bot_v20.py running inside work_dir."""
+    if not cmdline or not cmdline.strip():
+        return False
+    try:
+        tokens = shlex.split(cmdline)
+    except ValueError:
+        tokens = cmdline.split()
+    if not tokens:
+        return False
+
+    exe_name = os.path.basename(tokens[0]).lower()
+    if not exe_name.startswith("python"):
+        return False
+
+    # Exclude python -c / -m py_compile / pytest / linters
+    for i, tok in enumerate(tokens[1:], start=1):
+        low = tok.lower()
+        if low in ("-c", "-m"):
+            if low == "-c":
+                return False
+            if i + 1 < len(tokens):
+                mod = tokens[i + 1].lower()
+                if any(ex in mod for ex in EXCLUDED_CMD_TOKENS):
+                    return False
+        base_tok = os.path.basename(low)
+        if any(ex == base_tok or ex in base_tok for ex in EXCLUDED_CMD_TOKENS):
+            return False
+
+    # Must match escaped process_pattern as a script argument (not arbitrary substring)
+    escaped_pat = re.escape(process_pattern)
+    script_token: Optional[str] = None
+    for tok in tokens[1:]:
+        if tok.startswith("-"):
+            continue
+        if re.search(rf"(?:^|/){escaped_pat}$", tok):
+            script_token = tok
+            break
+    if script_token is None:
+        return False
+
+    # Verify process cwd is inside work_dir (and if script is absolute, also verify its path)
+    cwd_ok = bool(cwd and _is_within_dir(cwd, work_dir))
+    if os.path.isabs(script_token):
+        script_ok = _is_within_dir(script_token, work_dir)
+        return script_ok and (cwd is None or cwd_ok)
+    return cwd_ok
 
 
 def _parse_status_file(status_file: str) -> Tuple[Optional[float], Optional[int], str]:
@@ -93,7 +178,6 @@ def _parse_status_file(status_file: str) -> Tuple[Optional[float], Optional[int]
                 except ValueError:
                     pass
     except Exception:
-        # Corrupt/mid-write JSON: fall back to file mtime
         pass
     return best_ts, iteration_count, source
 
@@ -149,10 +233,62 @@ def _default_pid_cmdline(pid: int) -> str:
         return ""
 
 
-def _default_find_bot_pids(pattern: str) -> List[int]:
+def _default_pid_cwd(pid: int) -> Optional[str]:
+    proc_cwd = f"/proc/{pid}/cwd"
+    if os.path.exists(proc_cwd):
+        try:
+            return os.readlink(proc_cwd)
+        except OSError:
+            pass
+    # macOS fallback via lsof
     try:
         out = subprocess.check_output(
-            ["pgrep", "-f", f"python[^ ]* .*{pattern}"],
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        for line in out.splitlines():
+            if line.startswith("n"):
+                return line[1:].strip()
+    except Exception:
+        pass
+    return None
+
+
+def _default_pid_start_time(pid: int) -> Optional[float]:
+    """Return process start timestamp (epoch seconds) using ps etimes/lstart."""
+    try:
+        out = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "etimes="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        if out.isdigit():
+            return time.time() - float(int(out))
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        if out:
+            parsed = dt.datetime.strptime(out, "%a %b %d %H:%M:%S %Y")
+            return parsed.timestamp()
+    except Exception:
+        pass
+    return None
+
+
+def _default_find_bot_pids(pattern: str) -> List[int]:
+    try:
+        escaped = re.escape(pattern)
+        out = subprocess.check_output(
+            ["pgrep", "-f", f"python[^ ]* .*{escaped}"],
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=5,
@@ -187,6 +323,8 @@ class BotWatchdog:
         kill_fn: Callable[[int, int], None] = os.kill,
         pid_alive_fn: Callable[[int], bool] = _default_pid_alive,
         pid_cmdline_fn: Callable[[int], str] = _default_pid_cmdline,
+        pid_cwd_fn: Callable[[int], Optional[str]] = _default_pid_cwd,
+        pid_start_time_fn: Callable[[int], Optional[float]] = _default_pid_start_time,
         find_pids_fn: Callable[[str], List[int]] = _default_find_bot_pids,
         logger: Optional[logging.Logger] = None,
     ):
@@ -196,36 +334,68 @@ class BotWatchdog:
         self.kill_fn = kill_fn
         self.pid_alive_fn = pid_alive_fn
         self.pid_cmdline_fn = pid_cmdline_fn
+        self.pid_cwd_fn = pid_cwd_fn
+        self.pid_start_time_fn = pid_start_time_fn
         self.find_pids_fn = find_pids_fn
         self.log = logger or logging.getLogger("v20.watchdog")
-        self.last_kill_ts: float = 0.0
+        self.last_kill_ts: float = self._load_last_kill_ts()
         self.last_iteration_count: Optional[int] = None
 
+    def _load_last_kill_ts(self) -> float:
+        if not self.cfg.state_file or not os.path.isfile(self.cfg.state_file):
+            return 0.0
+        try:
+            with open(self.cfg.state_file, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("last_kill_ts"), (int, float)):
+                return float(data["last_kill_ts"])
+        except Exception:
+            pass
+        return 0.0
+
+    def _save_last_kill_ts(self, ts: float) -> None:
+        if not self.cfg.state_file:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.cfg.state_file), exist_ok=True)
+            tmp = f"{self.cfg.state_file}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"last_kill_ts": float(ts)}, fh)
+            os.replace(tmp, self.cfg.state_file)
+        except OSError as e:
+            self.log.error("Failed to persist watchdog state %s: %s", self.cfg.state_file, e)
+
+    def _pid_matches(self, pid: int) -> bool:
+        if pid == os.getpid() or not self.pid_alive_fn(pid):
+            return False
+        cmd = self.pid_cmdline_fn(pid)
+        cwd = self.pid_cwd_fn(pid)
+        return is_matching_bot_process(cmd, cwd, self.cfg.work_dir, self.cfg.process_pattern)
+
     def resolve_target_pid(self) -> Tuple[Optional[int], Optional[float]]:
-        """Return (pid, pid_file_mtime) for ONLY the live_bot_v20.py process."""
+        """Return (pid, started_ts) for ONLY the live_bot_v20.py process inside work_dir."""
         if self.cfg.pid_file and os.path.isfile(self.cfg.pid_file):
             try:
                 raw = open(self.cfg.pid_file, "r", encoding="utf-8").read().strip()
                 if raw.isdigit():
                     pid = int(raw)
-                    if pid != os.getpid() and self.pid_alive_fn(pid):
-                        cmd = self.pid_cmdline_fn(pid)
-                        if self.cfg.process_pattern in cmd:
-                            return pid, os.path.getmtime(self.cfg.pid_file)
+                    if self._pid_matches(pid):
+                        pid_mtime = os.path.getmtime(self.cfg.pid_file)
+                        proc_start = self.pid_start_time_fn(pid)
+                        started = max(pid_mtime, proc_start) if proc_start is not None else pid_mtime
+                        return pid, started
+                    elif pid != os.getpid() and self.pid_alive_fn(pid):
                         self.log.warning(
-                            "PID %d from %s does not match %s (cmd=%r) - refusing to target it",
-                            pid, self.cfg.pid_file, self.cfg.process_pattern, cmd,
+                            "PID %d from %s failed strict match for %s in %s - refusing to target",
+                            pid, self.cfg.pid_file, self.cfg.process_pattern, self.cfg.work_dir,
                         )
             except OSError:
                 pass
 
-        # Fallback: exact process match
-        pids = self.find_pids_fn(self.cfg.process_pattern)
-        for pid in pids:
-            if pid != os.getpid() and self.pid_alive_fn(pid):
-                cmd = self.pid_cmdline_fn(pid)
-                if self.cfg.process_pattern in cmd:
-                    return pid, None
+        # Fallback: strict process search
+        for pid in self.find_pids_fn(self.cfg.process_pattern):
+            if self._pid_matches(pid):
+                return pid, self.pid_start_time_fn(pid)
         return None, None
 
     def _append_alert(self, record: dict) -> None:
@@ -271,14 +441,14 @@ class BotWatchdog:
             self.log.debug("STOP_LOOP present - watchdog idle")
             return "stopped_by_flag"
 
-        pid, pid_mtime = self.resolve_target_pid()
+        pid, started_ts = self.resolve_target_pid()
         if pid is None:
-            self.log.debug("No running %s process found", self.cfg.process_pattern)
+            self.log.debug("No running %s process found in %s", self.cfg.process_pattern, self.cfg.work_dir)
             return "no_process"
 
-        # Startup grace period (based on bot.pid mtime)
-        if pid_mtime is not None:
-            proc_age = now - pid_mtime
+        # Startup grace period (from bot.pid mtime and/or OS process start time)
+        if started_ts is not None:
+            proc_age = now - started_ts
             if proc_age < self.cfg.startup_grace_sec:
                 self.log.debug(
                     "PID %d within startup grace (%.0fs < %ds) - skipping",
@@ -286,7 +456,7 @@ class BotWatchdog:
                 )
                 return "startup_grace"
 
-        # Cooldown after a previous kill
+        # Cooldown after a previous kill (persisted across watchdog restarts)
         if self.last_kill_ts > 0 and (now - self.last_kill_ts) < self.cfg.cooldown_sec:
             remaining = self.cfg.cooldown_sec - (now - self.last_kill_ts)
             self.log.debug("Watchdog cooldown active (%.0fs remaining)", remaining)
@@ -315,6 +485,7 @@ class BotWatchdog:
         )
         method = self._terminate_pid(pid)
         self.last_kill_ts = self.now_fn()
+        self._save_last_kill_ts(self.last_kill_ts)
 
         alert = {
             "timestamp_utc": dt.datetime.fromtimestamp(self.last_kill_ts, dt.timezone.utc).isoformat(),
