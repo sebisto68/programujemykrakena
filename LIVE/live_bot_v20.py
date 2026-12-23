@@ -1297,10 +1297,10 @@ class Exchange:
         
         # Try TP second
         if tp is not None:
+            tp_px = self._format_price(sym, float(tp))
             tp_attempts: List[Tuple[str, Dict[str, Any]]] = [
-                ("takeProfit", {"stopPrice": float(tp), "reduceOnly": True, "trigger": STOP_TRIGGER}),
-                ("takeProfit", {"triggerPrice": float(tp), "reduceOnly": True, "trigger": STOP_TRIGGER}),
-                ("take_profit",{"triggerPrice": float(tp), "reduceOnly": True})
+                ("takeProfit",  {"triggerPrice": tp_px, "triggerSignal": STOP_TRIGGER, "reduceOnly": True}),
+                ("take_profit", {"triggerPrice": tp_px, "triggerSignal": STOP_TRIGGER, "reduceOnly": True}),
             ]
             for typ, params in tp_attempts:
                 try:
@@ -1579,7 +1579,12 @@ def evaluate_btc_d1_regime(
     closed = completed_bars_1d(btc_d1_bars, now_ms=now_ms)
     if len(closed) < period:
         return None
-    closes = [float(b["close"]) for b in closed[-period:]]
+    try:
+        closes = [float(b["close"]) for b in closed[-period:]]
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not all(math.isfinite(c) for c in closes):
+        return None
     sma_val = sum(closes) / float(period)
     last_close = closes[-1]
     if last_close > sma_val:
@@ -2369,8 +2374,7 @@ class Trader:
             if EMERGENCY_SL_MULTIPLIER > 0 and self._is_valid_stop_side(side, em_sl, ref_price):
                 try:
                     ok, em_id = self._place_sl_order(sym, side, size, em_sl)
-                    _vfn = getattr(self.ex, "verify_order_open", None)
-                    if ok and em_id and (_vfn(sym, em_id) if callable(_vfn) else True):
+                    if ok and em_id:
                         return em_id, effective_bot_sl
                     if em_id:
                         self._enqueue_pending_cancel(sym, em_id)
@@ -2411,8 +2415,7 @@ class Trader:
         if self._is_valid_stop_side(side, target_native_sl, ref_price):
             try:
                 ok, cid_id = self._place_sl_order(sym, side, size, target_native_sl, cid=self._make_native_sl_cid(sym))
-                _vfn = getattr(self.ex, "verify_order_open", None)
-                if ok and cid_id and (_vfn(sym, cid_id) if callable(_vfn) else True):
+                if ok and cid_id:
                     new_sl_id = cid_id
                     placed_price = target_native_sl
                 elif cid_id:
@@ -2427,8 +2430,7 @@ class Trader:
             if EMERGENCY_SL_MULTIPLIER > 0 and self._is_valid_stop_side(side, em_sl, ref_price):
                 try:
                     ok, em_id = self._place_sl_order(sym, side, size, em_sl, cid=self._make_native_sl_cid(sym))
-                    _vfn = getattr(self.ex, "verify_order_open", None)
-                    if ok and em_id and (_vfn(sym, em_id) if callable(_vfn) else True):
+                    if ok and em_id:
                         new_sl_id = em_id
                         placed_price = em_sl
                         logging.warning(f"🛡️ ADOPT FALLBACK {sym}: Placed emergency SL @{em_sl:.4f} (ID: {em_id})")
@@ -2481,8 +2483,7 @@ class Trader:
                     sl_placed, sl_id = self._place_sl_order(
                         sym, side, size, native_sl, cid=self._make_native_sl_cid(sym)
                     )
-                    _vfn = getattr(self.ex, "verify_order_open", None)
-                    if sl_placed and sl_id and (_vfn(sym, sl_id) if callable(_vfn) else True):
+                    if sl_placed and sl_id:
                         self._native_sl_sync_meta[sym] = (time.time(), float(native_sl))
                         logging.info(
                             f"🛡️ NATIVE SL placed on entry {sym}: {native_sl:.4f} "
@@ -2502,8 +2503,7 @@ class Trader:
         if EMERGENCY_SL_MULTIPLIER > 0 and self._is_valid_stop_side(side, em_sl, ref_price):
             try:
                 em_placed, em_id = self._place_sl_order(sym, side, size, em_sl)
-                _vfn = getattr(self.ex, "verify_order_open", None)
-                if em_placed and em_id and (_vfn(sym, em_id) if callable(_vfn) else True):
+                if em_placed and em_id:
                     self._native_sl_sync_meta[sym] = (time.time(), float(em_sl))
                     logging.info(f"🛡️ EMERGENCY SL placed on exchange {sym}: {em_sl:.4f} ({EMERGENCY_SL_MULTIPLIER}x distance) | ID: {em_id}")
                     db_log("emergency_sl", sym, side, size, fill_price, 0.0, em_sl, 0.0, {
@@ -2576,8 +2576,7 @@ class Trader:
             logging.error(f"❌ NATIVE SL SYNC ({reason}) {op.symbol}: failed to place stop @{native_target_sl:.4f}: {e}")
             sl_placed, new_sl_id = False, ""
 
-        _vfn = getattr(self.ex, "verify_order_open", None)
-        verified = bool(sl_placed and new_sl_id and (_vfn(op.symbol, new_sl_id) if callable(_vfn) else True))
+        verified = bool(sl_placed and new_sl_id)  # verified once inside try_native_brackets
         if verified:
             op.native_sl_id = new_sl_id
             self._native_sl_sync_meta[op.symbol] = (now_ts, native_target_sl)
@@ -2620,8 +2619,7 @@ class Trader:
                 em_placed, em_id = self._place_sl_order(
                     op.symbol, op.side, op.size, em_sl, cid=self._make_native_sl_cid(op.symbol)
                 )
-                _vfn_em = getattr(self.ex, "verify_order_open", None)
-                if em_placed and em_id and (_vfn_em(op.symbol, em_id) if callable(_vfn_em) else True):
+                if em_placed and em_id:
                     op.native_sl_id = em_id
                     self._native_sl_sync_meta[op.symbol] = (now_ts, em_sl)
                     logging.warning(
@@ -2705,13 +2703,26 @@ class Trader:
             return list(cached[1]) if cached else []
 
     def get_btc_d1_regime(self, now_ts: Optional[float] = None) -> Optional[str]:
-        """Fetch BTC 1d candles and evaluate D1 SMA regime with a 15-minute (900s) TTL cache."""
+        """Fetch BTC 1d candles and evaluate D1 SMA regime.
+        Cache: 900s for a valid regime, 60s for None (F2), invalidated on UTC day change (F3).
+        After a fetch exception: 60s cooldown; at most 1 D1 fetch per main-loop iteration (F1).
+        """
         if not hasattr(self, "_btc_d1_regime_cache"):
             self._btc_d1_regime_cache = None  # Tuple[float, Optional[str]]
         now = time.time() if now_ts is None else float(now_ts)
+        day = int(now // 86400)
         cached = self._btc_d1_regime_cache
-        if cached is not None and (now - cached[0]) < 900.0:
-            return cached[1]
+        if cached is not None:
+            ttl = 900.0 if cached[1] is not None else 60.0
+            if int(cached[0] // 86400) == day and 0.0 <= (now - cached[0]) < ttl:
+                return cached[1]
+        err_ts = getattr(self, "_btc_d1_fetch_error_ts", None)
+        if err_ts is not None and 0.0 <= (now - err_ts) < 60.0:
+            return None
+        it = getattr(self, "iteration_count", None)
+        if it is not None and getattr(self, "_btc_d1_fetch_iter", None) == it:
+            return None
+        self._btc_d1_fetch_iter = it
         limit = max(int(DONCHIAN_BTC_D1_SMA_PERIOD) + 10, 65)
         try:
             bars = self.ex.x.fetch_ohlcv(DONCHIAN_BTC_SYMBOL, timeframe="1d", limit=limit)
@@ -2723,9 +2734,11 @@ class Trader:
                 parsed, period=DONCHIAN_BTC_D1_SMA_PERIOD, now_ms=int(now * 1000)
             )
             self._btc_d1_regime_cache = (now, regime)
+            self._btc_d1_fetch_error_ts = None
             return regime
         except Exception as e:
-            logging.debug(f"get_btc_d1_regime({DONCHIAN_BTC_SYMBOL}) failed: {e}")
+            self._btc_d1_fetch_error_ts = now
+            logging.debug(f"get_btc_d1_regime({DONCHIAN_BTC_SYMBOL}) failed: {e} (cooldown 60s)")
             return None
 
     def maybe_refresh_adaptive_capital(self, force: bool = False) -> Optional[float]:

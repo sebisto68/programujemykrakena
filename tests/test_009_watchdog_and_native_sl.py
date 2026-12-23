@@ -255,7 +255,9 @@ def _make_sync_trader(monkeypatch, last_price: float = 100.0):
                 return (False, "", "")
             self.counter += 1
             oid = f"sl-{self.counter}"
-            if not self.vanish_new_order:
+            if self.vanish_new_order:
+                return (False, "", oid)  # real try_native_brackets: verify failed -> (False, "", sl_id)
+            if True:
                 open_orders.setdefault(sym, []).append({
                     "id": oid, "reduceOnly": True, "type": "stop",
                     "side": "sell" if side == "buy" else "buy",
