@@ -312,7 +312,10 @@ def test_item7_catastrophic_buffer_formula_and_mark_trigger(monkeypatch):
     assert ok is True and sl_id == "k-mark-1"
     assert sent[0][2] == "buy"
     assert sent[0][4]["reduceOnly"] is True
-    assert sent[0][4]["trigger"] == "mark"
+    assert sent[0][4]["triggerSignal"] == "mark"
+    assert "trigger" not in sent[0][4]
+    assert "stopPrice" not in sent[0][4]
+    assert "triggerPrice" in sent[0][4]
     assert sent[0][4]["clientOrderId"] == "v20nsl-XRP-1"
 
 
@@ -346,7 +349,7 @@ def test_f1_adversarial_vanished_new_sl_never_cancels_old_stop(monkeypatch):
     ex.x = _VanishRaw()
     monkeypatch.setattr(bot.time, "sleep", lambda s: None)
     placed, _, returned_id = ex.try_native_brackets("BTC/USD:USD", "buy", 1.0, tp=None, sl=98.0)
-    assert placed is False and returned_id == ""
+    assert placed is False and returned_id == "sl-vanished"
 
 
 def test_f2_adversarial_adoption_sl_vs_tp_reuse_place_before_cancel_and_flag(monkeypatch):
@@ -467,3 +470,197 @@ def test_wrong_side_and_rate_limit_and_emergency_fallback(monkeypatch):
     assert tr2.sync_native_sl(op2, target_sl=99.85, last_price=98.0, reason="breakeven", force=True) is False
     assert op2.native_sl_id == "sl-1"
     assert len(events2) == 2 and events2[1][5] > 100.0
+
+
+# ========== QRM-7 Re-test Fixes (NF1-NF5) ==========
+
+def test_nf1_ccxt_krakenfutures_create_order_request_mark_trigger(monkeypatch):
+    """NF1 [BLOCKER]: Real offline ccxt.krakenfutures().create_order_request must send triggerSignal='mark',
+    formatted triggerPrice, reduceOnly=True, and NO stray 'trigger' or raw 'stopPrice' key in ALL attempts.
+    """
+    import ccxt
+
+    kf = ccxt.krakenfutures()
+    kf.markets = {
+        "BTC/USD:USD": {
+            "id": "PF_XBTUSD",
+            "symbol": "BTC/USD:USD",
+            "base": "BTC",
+            "quote": "USD",
+            "settle": "USD",
+            "type": "swap",
+            "swap": True,
+            "precision": {"amount": 0.001, "price": 0.1},
+            "limits": {"amount": {"min": 0.001}, "price": {"min": 0.1}},
+        }
+    }
+    kf.markets_by_id = {"PF_XBTUSD": [kf.markets["BTC/USD:USD"]]}
+
+    ex = bot.Exchange.__new__(bot.Exchange)
+    ex.rules = {"BTC/USD:USD": bot.MarketRule(pstep=0.1, step=0.001, minAmt=0.001, precisionAmt=0.001)}
+
+    captured = []
+
+    class _OfflineWrapper:
+        def price_to_precision(self, sym, px):
+            return kf.price_to_precision(sym, px)
+
+        def create_order(self, sym, typ, side, amt, price, params):
+            req = kf.create_order_request(sym, typ, side, amt, price, dict(params))
+            captured.append((typ, dict(params), req))
+            # Force fallback to second attempt ('stop_loss') on first call so BOTH attempts are tested
+            if len(captured) == 1:
+                raise RuntimeError("simulate first attempt fallback")
+            return {"id": "kf-mark-2"}
+
+        def fetch_open_orders(self, sym):
+            return [{"id": "kf-mark-2", "reduceOnly": True, "type": "stop"}]
+
+    ex.x = _OfflineWrapper()
+    monkeypatch.setattr(bot.time, "sleep", lambda s: None)
+
+    cid = bot.Trader._make_native_sl_cid("BTC/USD:USD")
+    ok, _, sl_id = ex.try_native_brackets(
+        "BTC/USD:USD", "buy", 1.0, tp=None, sl=98765.4321,
+        sl_trigger="mark", client_order_id=cid,
+    )
+    assert ok is True and sl_id == "kf-mark-2"
+    assert len(captured) == 2  # Both 'stop' and 'stop_loss' attempts verified!
+    for typ, params, req in captured:
+        assert "trigger" not in params, f"{typ} must not pass stray 'trigger'"
+        assert "stopPrice" not in params, f"{typ} must not pass raw 'stopPrice'"
+        assert params["triggerSignal"] == "mark"
+        assert params["reduceOnly"] is True
+        assert params["triggerPrice"] == "98765.4"
+        assert req["triggerSignal"] == "mark", f"ccxt request for {typ} must send triggerSignal='mark'"
+        assert "trigger" not in req, f"ccxt request for {typ} must not include stray 'trigger'"
+        assert req["reduceOnly"] is True
+        assert req["cliOrdId"] == cid
+
+
+def test_nf2_pending_cancel_ordernotfound_variants_max_attempts_and_ttl(monkeypatch):
+    """NF2: Pending cancel queue removes OrderNotFound / orderNotFound / notFound / 'does not exist',
+    and enforces max_attempts & TTL so entries cannot retry forever.
+    """
+    import ccxt
+
+    tr = bot.Trader.__new__(bot.Trader)
+    tr._pending_cancel_sl_ids = {}
+    tr._pending_cancel_meta = {}
+
+    class _MockX:
+        def __init__(self):
+            self.err = None
+        def cancel_order(self, oid, sym):
+            raise self.err
+
+    class _MockEx:
+        def __init__(self):
+            self.x = _MockX()
+
+    tr.ex = _MockEx()
+
+    for idx, exc in enumerate([
+        ccxt.OrderNotFound("order gone"),
+        RuntimeError("krakenfutures orderNotFound"),
+        RuntimeError("API error: notFound"),
+        RuntimeError("Order does not exist on book"),
+    ]):
+        oid = f"sl-gone-{idx}"
+        tr._enqueue_pending_cancel("BTC/USD:USD", oid)
+        tr.ex.x.err = exc
+        cleaned = tr.retry_pending_sl_cancels("BTC/USD:USD")
+        assert cleaned == 1
+        assert oid not in tr._pending_cancel_sl_ids.get("BTC/USD:USD", [])
+
+    # Max attempts bound: persistent 503 error drops after max_attempts=3
+    tr._enqueue_pending_cancel("BTC/USD:USD", "sl-stuck")
+    tr.ex.x.err = RuntimeError("503 service unavailable")
+    assert tr.retry_pending_sl_cancels("BTC/USD:USD", max_attempts=3, ttl_sec=3600.0) == 0
+    assert tr.retry_pending_sl_cancels("BTC/USD:USD", max_attempts=3, ttl_sec=3600.0) == 0
+    assert tr.retry_pending_sl_cancels("BTC/USD:USD", max_attempts=3, ttl_sec=3600.0) == 1
+    assert "sl-stuck" not in tr._pending_cancel_sl_ids.get("BTC/USD:USD", [])
+
+    # TTL bound: expired entry is dropped without looping forever
+    tr._enqueue_pending_cancel("ETH/USD:USD", "sl-expired")
+    tr._pending_cancel_meta[("ETH/USD:USD", "sl-expired")]["first_ts"] = bot.time.time() - 4000.0
+    assert tr.retry_pending_sl_cancels("ETH/USD:USD", max_attempts=10, ttl_sec=3600.0) == 1
+    assert "sl-expired" not in tr._pending_cancel_sl_ids.get("ETH/USD:USD", [])
+
+
+def test_nf3_verify_false_negative_enqueues_cancel_and_no_duplicate_verify(monkeypatch):
+    """NF3: When create_order succeeded but verify_order_open timed out (false negative),
+    new_sl_id is enqueued for cancel/recheck (never orphaned), and Trader has no duplicate _verify_sl_order_open.
+    """
+    import ccxt
+
+    assert not hasattr(bot.Trader, "_verify_sl_order_open")
+
+    ex = bot.Exchange.__new__(bot.Exchange)
+    ex.rules = {"BTC/USD:USD": bot.MarketRule(pstep=0.1, step=0.001, minAmt=0.001, precisionAmt=0.001)}
+    live_orders = [{"id": "sl-old", "reduceOnly": True, "type": "stop", "stopPrice": 99.0}]
+
+    class _TimeoutVerifyRaw:
+        def create_order(self, sym, typ, side, amt, price, params):
+            live_orders.append({"id": "sl-new-live", "reduceOnly": True, "type": "stop"})
+            return {"id": "sl-new-live"}
+        def fetch_open_orders(self, sym):
+            raise ccxt.RequestTimeout("timeout")
+        def cancel_order(self, oid, sym):
+            live_orders[:] = [o for o in live_orders if o["id"] != oid]
+
+    ex.x = _TimeoutVerifyRaw()
+    ex.fetch_last_price = lambda sym: 101.0
+
+    tr = bot.Trader.__new__(bot.Trader)
+    tr.ex = ex
+    tr._native_sl_sync_meta = {}
+    tr._pending_cancel_sl_ids = {}
+    tr._pending_cancel_meta = {}
+
+    op = bot.OpenPos(
+        symbol="BTC/USD:USD", side="buy", entry=100.0, size=10.0,
+        tp=110.0, sl=99.0, native_brackets=False, native_sl_id="sl-old",
+    )
+    monkeypatch.setattr(bot, "NATIVE_SL_SYNC_ENABLED", True)
+    monkeypatch.setattr(bot, "db_log", lambda *a, **kw: None)
+    monkeypatch.setattr(bot.time, "sleep", lambda s: None)
+
+    ok = tr.sync_native_sl(op, target_sl=100.1, last_price=101.0, reason="breakeven", force=True)
+    assert ok is False
+    assert op.native_sl_id == "sl-old"
+    assert "sl-new-live" in tr._pending_cancel_sl_ids.get("BTC/USD:USD", [])
+
+    # Subsequent pending-cancel sweep cleans up the orphaned stop
+    cleaned = tr.retry_pending_sl_cancels("BTC/USD:USD")
+    assert cleaned == 1
+    assert [o["id"] for o in live_orders] == ["sl-old"]
+
+
+def test_nf4_adopt_reuse_requires_positive_amount(monkeypatch):
+    """NF4: Existing tagged v20nsl- stop with amount=0/missing MUST NOT be reused."""
+    monkeypatch.setattr(bot, "NATIVE_SL_SYNC_ENABLED", True)
+    tr, events, open_orders = _make_sync_trader(monkeypatch, last_price=100.0)
+    target_sl = tr._compute_buffered_native_sl(100.0, "buy", 99.0)
+    open_orders["BTC/USD:USD"] = [
+        {
+            "id": "sl-zero-amt", "clientOrderId": "v20nsl-BTCUSD-123456-abcd",
+            "reduceOnly": True, "side": "sell", "type": "stop",
+            "stopPrice": target_sl, "amount": 0,
+        }
+    ]
+    sl_id, _ = tr._adopt_algo_native_sl("BTC/USD:USD", "buy", 10.0, 100.0, 99.0, last_price=100.0)
+    assert sl_id != "sl-zero-amt"
+    assert any(e[0] == "place" for e in events)
+
+
+def test_nf5_cliordid_uuid_and_max_len_27():
+    """NF5: cliOrdId uses uuid4().hex[:4], total length <= 27, and stays unique within same millisecond."""
+    cids = [bot.Trader._make_native_sl_cid("FARTCOIN/USD:USD") for _ in range(20)]
+    for cid in cids:
+        assert cid.startswith(bot.NATIVE_SL_CLIENT_ORDER_PREFIX)
+        assert len(cid) <= 27
+        parts = cid.split("-")
+        assert len(parts[-1]) == 4
+        int(parts[-1], 16)  # valid 4-char hex from uuid4
+    assert len(set(cids)) == 20
