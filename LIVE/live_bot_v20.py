@@ -213,6 +213,10 @@ BREAKEVEN_AFTER_TP1 = getenv_bool("BREAKEVEN_AFTER_TP1", True)  # Move SL to bre
 
 # v1.8.1: Emergency SL on exchange (safety net if bot crashes offline)
 EMERGENCY_SL_MULTIPLIER = getenv_num("EMERGENCY_SL_MULTIPLIER", 3.0)  # Wide SL backup (3x normal distance)
+NATIVE_SL_SYNC_ENABLED        = getenv_bool("NATIVE_SL_SYNC_ENABLED", True)      # Sync Kraken reduceOnly SL with bot SL
+NATIVE_SL_SYNC_MIN_INTERVAL_S = getenv_int("NATIVE_SL_SYNC_MIN_INTERVAL_S", 30)  # Min seconds between trailing SL edits per symbol
+NATIVE_SL_SYNC_MIN_DELTA_PCT  = getenv_num("NATIVE_SL_SYNC_MIN_DELTA_PCT", 0.0005)  # Min 0.05% SL move before editing exchange stop
+CCXT_TIMEOUT_MS               = getenv_int("CCXT_TIMEOUT_MS", 30000)             # HTTP timeout (ms) for ccxt exchange calls
 
 # Loss guard
 MAX_CONSEC_LOSSES   = getenv_int("MAX_CONSECUTIVE_LOSSES", 3)
@@ -429,7 +433,7 @@ def db_log(kind: str, symbol: str = "", side: str = "", size: float = 0.0,
            price: float = 0.0, tp: float = 0.0, sl: float = 0.0,
            pnl: float = 0.0, extra: Dict[str, Any] = None) -> None:
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=15.0)
         c = conn.cursor()
         ts_value = int(time.time())
         c.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -449,7 +453,7 @@ def db_transact(func):
     def wrapper(*args, **kwargs):
         conn = None
         try:
-            conn = sqlite3.connect(DB_PATH)
+            conn = sqlite3.connect(DB_PATH, timeout=15.0)
             conn.execute("BEGIN TRANSACTION")
             result = func(conn, *args, **kwargs)
             conn.commit()
@@ -770,7 +774,7 @@ class Exchange:
         opts = {
             "enableRateLimit": True, 
             "options": {"defaultType": "swap"},
-            "timeout": 30000,  # v2.1: 30s timeout (was 15s - too short for slow connections)
+            "timeout": CCXT_TIMEOUT_MS,  # Env-configurable ccxt HTTP timeout (default 30000ms)
             "asyncio_loop": None,  # Prevent asyncio issues
         }
         if BOT_MODE == "live":
@@ -2016,6 +2020,181 @@ class Trader:
             tol = max(0.05, abs(float(notional)) * 0.003)
             if abs(pnl) <= tol:
                 return True
+        return False
+
+    @staticmethod
+    def _compute_emergency_sl(entry: float, side: str, bot_sl: float) -> float:
+        """Compute wide emergency stop level (EMERGENCY_SL_MULTIPLIER x SL distance)."""
+        mult = max(1.0, float(EMERGENCY_SL_MULTIPLIER)) if EMERGENCY_SL_MULTIPLIER > 0 else 2.5
+        base_dist = abs(float(bot_sl) - float(entry))
+        if base_dist <= 0:
+            base_dist = float(entry) * max(float(FIXED_SL_PCT), 0.005)
+        em_dist = base_dist * mult
+        if side == "buy":
+            return max(1e-9, float(entry) - em_dist)
+        return float(entry) + em_dist
+
+    @staticmethod
+    def _is_valid_stop_side(side: str, stop_price: float, ref_price: float) -> bool:
+        """Verify stop_price is on the correct side of market (LONG: < ref, SHORT: > ref)."""
+        if stop_price <= 0:
+            return False
+        if ref_price <= 0:
+            return True
+        if side == "buy":
+            return stop_price < ref_price
+        return stop_price > ref_price
+
+    def _place_initial_algo_sl(
+        self,
+        sym: str,
+        side: str,
+        size: float,
+        fill_price: float,
+        bot_sl: float,
+        last_price: float = 0.0,
+    ) -> str:
+        """Place exchange reduceOnly stop on entry in ALGO mode.
+        When NATIVE_SL_SYNC_ENABLED=True: places stop at bot_sl (with fallback to emergency_sl on failure).
+        When False: preserves legacy emergency_sl-only behavior.
+        """
+        if not hasattr(self, "_native_sl_sync_meta"):
+            self._native_sl_sync_meta = {}
+        ref_price = float(last_price) if last_price and last_price > 0 else float(fill_price)
+        em_sl = self._compute_emergency_sl(fill_price, side, bot_sl)
+
+        if NATIVE_SL_SYNC_ENABLED and bot_sl > 0 and self._is_valid_stop_side(side, bot_sl, ref_price):
+            try:
+                sl_placed, _, sl_id = self.ex.try_native_brackets(sym, side, size, tp=None, sl=bot_sl)
+                if sl_placed and sl_id:
+                    self._native_sl_sync_meta[sym] = (time.time(), float(bot_sl))
+                    logging.info(f"🛡️ NATIVE SL placed on entry {sym}: {bot_sl:.4f} (reduceOnly, ID: {sl_id})")
+                    db_log("native_sl_sync", sym, side, size, ref_price, 0.0, bot_sl, 0.0, {
+                        "reason": "entry", "order_id": sl_id, "fallback": False,
+                    })
+                    return sl_id
+                logging.warning(f"⚠️ NATIVE SL entry placement failed for {sym} @{bot_sl:.4f} - falling back to emergency SL @{em_sl:.4f}")
+            except Exception as e:
+                logging.warning(f"⚠️ NATIVE SL entry error for {sym}: {e} - falling back to emergency SL @{em_sl:.4f}")
+
+        # Legacy mode or fallback to emergency SL
+        if EMERGENCY_SL_MULTIPLIER > 0 and self._is_valid_stop_side(side, em_sl, ref_price):
+            try:
+                em_placed, _, em_id = self.ex.try_native_brackets(sym, side, size, tp=None, sl=em_sl)
+                if em_placed and em_id:
+                    self._native_sl_sync_meta[sym] = (time.time(), float(em_sl))
+                    logging.info(f"🛡️ EMERGENCY SL placed on exchange {sym}: {em_sl:.4f} ({EMERGENCY_SL_MULTIPLIER}x distance) | ID: {em_id}")
+                    db_log("emergency_sl", sym, side, size, fill_price, 0.0, em_sl, 0.0, {
+                        "multiplier": EMERGENCY_SL_MULTIPLIER, "bot_sl": bot_sl, "order_id": em_id,
+                    })
+                    return em_id
+            except Exception as e:
+                logging.warning(f"⚠️ Emergency SL placement failed for {sym}: {e}")
+        return ""
+
+    def sync_native_sl(
+        self,
+        op: OpenPos,
+        target_sl: float,
+        last_price: Optional[float] = None,
+        reason: str = "update",
+        force: bool = False,
+    ) -> bool:
+        """Safely synchronize Kraken reduceOnly SL order with bot SL (place-before-cancel).
+        - Validates side of market (LONG: SL < price, SHORT: SL > price).
+        - Rate-limits frequent trailing edits (NATIVE_SL_SYNC_MIN_INTERVAL_S & MIN_DELTA_PCT).
+        - Never cancels the old stop until the new stop is confirmed placed.
+        - Falls back to emergency SL if no stop exists and placing target_sl fails.
+        """
+        if not NATIVE_SL_SYNC_ENABLED:
+            return False
+        if target_sl is None or float(target_sl) <= 0 or op.size <= 0:
+            return False
+        target_sl = float(target_sl)
+        if not hasattr(self, "_native_sl_sync_meta"):
+            self._native_sl_sync_meta = {}
+
+        # 1. Determine reference market price and enforce valid stop side
+        ref_price = float(last_price) if (last_price is not None and float(last_price) > 0) else 0.0
+        if ref_price <= 0:
+            try:
+                ref_price = float(self.ex.fetch_last_price(op.symbol) or 0.0)
+            except Exception:
+                ref_price = 0.0
+
+        if ref_price > 0 and not self._is_valid_stop_side(op.side, target_sl, ref_price):
+            logging.warning(
+                f"⚠️ NATIVE SL SYNC REJECTED ({reason}) {op.symbol}: "
+                f"target_sl={target_sl:.4f} on wrong side of market (side={op.side}, price={ref_price:.4f}) - keeping existing stop"
+            )
+            return False
+
+        # 2. Rate limit & min-delta check (bypassed when force=True or when no stop exists yet)
+        now_ts = time.time()
+        old_sl_id = op.native_sl_id or ""
+        last_sync_ts, last_synced_sl = self._native_sl_sync_meta.get(op.symbol, (0.0, 0.0))
+        if old_sl_id and not force:
+            if NATIVE_SL_SYNC_MIN_INTERVAL_S > 0 and (now_ts - last_sync_ts) < NATIVE_SL_SYNC_MIN_INTERVAL_S:
+                logging.debug(
+                    f"⏳ NATIVE SL SYNC rate-limited {op.symbol} ({now_ts - last_sync_ts:.1f}s < {NATIVE_SL_SYNC_MIN_INTERVAL_S}s)"
+                )
+                return False
+            if last_synced_sl > 0 and NATIVE_SL_SYNC_MIN_DELTA_PCT > 0:
+                rel_delta = abs(target_sl - last_synced_sl) / last_synced_sl
+                if rel_delta < NATIVE_SL_SYNC_MIN_DELTA_PCT:
+                    logging.debug(
+                        f"⏳ NATIVE SL SYNC delta too small {op.symbol} ({rel_delta*100:.4f}% < {NATIVE_SL_SYNC_MIN_DELTA_PCT*100:.4f}%)"
+                    )
+                    return False
+
+        # 3. Place-before-cancel: place new reduceOnly stop FIRST so position is never unprotected
+        try:
+            sl_placed, _, new_sl_id = self.ex.try_native_brackets(
+                op.symbol, op.side, op.size, tp=None, sl=target_sl
+            )
+        except Exception as e:
+            logging.error(f"❌ NATIVE SL SYNC ({reason}) {op.symbol}: failed to place stop @{target_sl:.4f}: {e}")
+            sl_placed, new_sl_id = False, ""
+
+        if sl_placed and new_sl_id:
+            op.native_sl_id = new_sl_id
+            self._native_sl_sync_meta[op.symbol] = (now_ts, target_sl)
+            if old_sl_id and old_sl_id != new_sl_id:
+                try:
+                    self.ex.x.cancel_order(old_sl_id, op.symbol)
+                    logging.debug(f"Cancelled superseded SL order {old_sl_id} for {op.symbol}")
+                except Exception as cancel_err:
+                    logging.warning(f"⚠️ Failed to cancel old SL {old_sl_id} for {op.symbol} after placing {new_sl_id}: {cancel_err}")
+            logging.info(f"✅ NATIVE SL SYNC ({reason}) {op.symbol}: stop @{target_sl:.4f} (ID: {new_sl_id})")
+            db_log("native_sl_sync", op.symbol, op.side, op.size, ref_price, op.tp, target_sl, 0.0, {
+                "reason": reason, "old_sl_id": old_sl_id, "new_sl_id": new_sl_id, "fallback": False,
+            })
+            return True
+
+        # 4. Placement failed: keep old stop if present, else fall back to emergency SL
+        if old_sl_id:
+            logging.warning(
+                f"⚠️ NATIVE SL SYNC ({reason}) {op.symbol}: new stop @{target_sl:.4f} failed; existing stop {old_sl_id} preserved"
+            )
+            return False
+
+        em_sl = self._compute_emergency_sl(op.entry, op.side, target_sl)
+        if EMERGENCY_SL_MULTIPLIER > 0 and self._is_valid_stop_side(op.side, em_sl, ref_price):
+            try:
+                em_placed, _, em_id = self.ex.try_native_brackets(
+                    op.symbol, op.side, op.size, tp=None, sl=em_sl
+                )
+                if em_placed and em_id:
+                    op.native_sl_id = em_id
+                    self._native_sl_sync_meta[op.symbol] = (now_ts, em_sl)
+                    logging.warning(
+                        f"🛡️ NATIVE SL FALLBACK ({reason}) {op.symbol}: placed emergency SL @{em_sl:.4f} (ID: {em_id})"
+                    )
+                    db_log("native_sl_fallback", op.symbol, op.side, op.size, ref_price, op.tp, em_sl, 0.0, {
+                        "reason": reason, "target_sl": target_sl, "emergency_sl": em_sl, "order_id": em_id,
+                    })
+            except Exception as em_err:
+                logging.error(f"❌ NATIVE SL FALLBACK failed for {op.symbol}: {em_err}")
         return False
 
     def fetch_recent_trade_costs(
@@ -3685,21 +3864,8 @@ class Trader:
         # v1.8.1: Always place emergency SL on exchange (even in algo mode)
         # This protects against bot crashes - bot manages tight SL, exchange has wide backup
         # v1.8.3 FIX: Don't set native_ok=True in algo mode (prevents algorithmic management)
-        if BRACKET_MODE.lower() == "algo" and EMERGENCY_SL_MULTIPLIER > 0:
-            try:
-                # Calculate wide emergency SL (e.g. 3x normal = 1.8% instead of 0.6%)
-                emergency_sl_dist = abs(sl - fill_price) * EMERGENCY_SL_MULTIPLIER
-                emergency_sl = fill_price - emergency_sl_dist if side == "buy" else fill_price + emergency_sl_dist
-                
-                # v1.9.0: Capture order IDs from emergency SL placement
-                emergency_placed, _, emergency_sl_id = self.ex.try_native_brackets(sym, side, actual_size, tp=None, sl=emergency_sl)
-                if emergency_placed:
-                    logging.info(f"🛡️ EMERGENCY SL placed on exchange {sym}: {emergency_sl:.4f} ({EMERGENCY_SL_MULTIPLIER}x distance) | ID: {emergency_sl_id}")
-                    db_log("emergency_sl", sym, side, actual_size, fill_price, tp, emergency_sl, 0.0, {"multiplier": EMERGENCY_SL_MULTIPLIER, "bot_sl": sl, "order_id": emergency_sl_id})
-                    native_sl_id = emergency_sl_id  # v1.9.0: Track emergency SL order ID
-                # Keep native_ok=False so bot manages position algorithmically
-            except Exception as e:
-                logging.warning(f"Emergency SL placement failed {sym}: {e}")
+        if BRACKET_MODE.lower() == "algo":
+            native_sl_id = self._place_initial_algo_sl(sym, side, actual_size, fill_price, sl, last_price=last)
         
         elif BRACKET_MODE.lower() in ("native", "exchange"):
             try:
@@ -3883,12 +4049,7 @@ class Trader:
             native_tp_id = ""
             native_sl_id = ""
             if BRACKET_MODE.lower() == "algo":
-                em_dist = abs(sl - fill_price) * EMERGENCY_SL_MULTIPLIER
-                em_sl = fill_price - em_dist if side == "buy" else fill_price + em_dist
-                try:
-                    _, _, native_sl_id = self.ex.try_native_brackets(sym, side, actual_size, tp=None, sl=em_sl)
-                except Exception as e:
-                    logging.warning(f"⚠️ DONCHIAN-1H emergency SL failed {sym}: {e}")
+                native_sl_id = self._place_initial_algo_sl(sym, side, actual_size, fill_price, sl, last_price=last)
             elif BRACKET_MODE.lower() in ("native", "exchange"):
                 try:
                     native_ok, native_tp_id, native_sl_id = self.ex.try_native_brackets(sym, side, actual_size, tp, sl)
@@ -4065,13 +4226,7 @@ class Trader:
         native_sl_id = ""
         
         if BRACKET_MODE.lower() == "algo":
-            # Emergency SL only
-            emergency_sl_dist = abs(sl - fill_price) * EMERGENCY_SL_MULTIPLIER
-            emergency_sl = fill_price - emergency_sl_dist if side == "buy" else fill_price + emergency_sl_dist
-            try:
-                _, _, native_sl_id = self.ex.try_native_brackets(sym, side, actual_size, tp=None, sl=emergency_sl)
-            except Exception:
-                pass
+            native_sl_id = self._place_initial_algo_sl(sym, side, actual_size, fill_price, sl, last_price=last)
         elif BRACKET_MODE.lower() in ("native", "exchange"):
             try:
                 native_ok, native_tp_id, native_sl_id = self.ex.try_native_brackets(sym, side, actual_size, tp, sl)
@@ -4494,15 +4649,8 @@ class Trader:
                                     op.sl = be_sl
                                     op.breakeven_set = True  # v2.1: Mark breakeven as set
                                     
-                                    if op.native_sl_id:
-                                        try:
-                                            self.ex.x.cancel_order(op.native_sl_id, op.symbol)
-                                            sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=be_sl)
-                                            if sl_placed:
-                                                op.native_sl_id = new_sl_id
-                                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} after adopted TP1 - updated on exchange")
-                                        except Exception as e:
-                                            logging.error(f"❌ BREAKEVEN exchange update failed: {e}")
+                                    if self.sync_native_sl(op, be_sl, last_price=last, reason="adopted_tp1_be", force=True):
+                                        logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} after adopted TP1 - updated on exchange")
                                     else:
                                         logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl:.4f} after adopted TP1")
                             except Exception as e:
@@ -4550,23 +4698,9 @@ class Trader:
                             else:
                                 op.peak_price = min(op.peak_price, last) if op.peak_price > 0 else last
                             
-                            # v2.1.3: Update SL on exchange if we have native SL order
-                            if op.native_sl_id:
-                                try:
-                                    # Cancel old SL
-                                    self.ex.x.cancel_order(op.native_sl_id, op.symbol)
-                                    logging.debug(f"Cancelled old SL order {op.native_sl_id} for breakeven")
-                                    
-                                    # Place new SL at breakeven (entry +/- buffer)
-                                    sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=be_sl)
-                                    if sl_placed:
-                                        op.native_sl_id = new_sl_id
-                                        logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} (+{profit_pct*100:.2f}% profit) - updated on exchange")
-                                        self.breakeven_triggers += 1  # v2.1: Track stats
-                                    else:
-                                        logging.warning(f"⚠️ BREAKEVEN {op.symbol}: Failed to place new SL on exchange!")
-                                except Exception as e:
-                                    logging.error(f"❌ BREAKEVEN {op.symbol}: Exchange SL update failed: {e}")
+                            # Sync exchange SL safely (place-before-cancel + side check + fallback)
+                            if self.sync_native_sl(op, be_sl, last_price=last, reason="breakeven", force=True):
+                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} (+{profit_pct*100:.2f}% profit) - updated on exchange")
                             else:
                                 logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} (+{profit_pct*100:.2f}% profit)")
                             
@@ -4727,18 +4861,8 @@ class Trader:
                                             op.sl = be_sl
                                             op.breakeven_set = True  # v2.1: Mark breakeven as set
                                             
-                                            # Update on exchange if native brackets
-                                            if op.native_sl_id:
-                                                try:
-                                                    self.ex.x.cancel_order(op.native_sl_id, op.symbol)
-                                                    sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=be_sl)
-                                                    if sl_placed:
-                                                        op.native_sl_id = new_sl_id
-                                                        logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} after TP1 - updated on exchange")
-                                                    else:
-                                                        logging.warning(f"⚠️ BREAKEVEN {op.symbol}: Failed to update on exchange after TP1")
-                                                except Exception as e:
-                                                    logging.error(f"❌ BREAKEVEN {op.symbol}: Exchange update failed after TP1: {e}")
+                                            if self.sync_native_sl(op, be_sl, last_price=last, reason="tp1_breakeven", force=True):
+                                                logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} after TP1 - updated on exchange")
                                             else:
                                                 logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl:.4f} after TP1")
                                     except Exception as e:
@@ -4756,15 +4880,8 @@ class Trader:
                                         op.sl = be_sl
                                         op.breakeven_set = True  # v2.1: Mark breakeven as set
                                         
-                                        if op.native_sl_id:
-                                            try:
-                                                self.ex.x.cancel_order(op.native_sl_id, op.symbol)
-                                                sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=be_sl)
-                                                if sl_placed:
-                                                    op.native_sl_id = new_sl_id
-                                                    logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} (size too small for TP1) - updated on exchange")
-                                            except Exception as e:
-                                                logging.error(f"❌ BREAKEVEN exchange update failed: {e}")
+                                        if self.sync_native_sl(op, be_sl, last_price=last, reason="tp1_small_breakeven", force=True):
+                                            logging.info(f"🔒 BREAKEVEN {op.symbol}: SL {old_sl:.4f} -> {be_sl:.4f} (size too small for TP1) - updated on exchange")
                                         else:
                                             logging.info(f"🔒 BREAKEVEN {op.symbol}: SL moved to breakeven {be_sl:.4f}")
                             finally:
@@ -4888,22 +5005,8 @@ class Trader:
                             logging.info(f"📈 TRAIL {op.symbol}: SL {op.sl:.4f} -> {new_sl:.4f} (peak {op.peak_price:.4f}, gap {symbol_trail_gap*100:.2f}%) | Secured: {secured_profit_pct:+.2f}% of {current_profit_pct:+.2f}% profit")
                             self.trailing_updates += 1  # v2.1: Track stats
                             
-                            # v2.1.3 CRITICAL: Update SL on exchange if we have native SL order
-                            if op.native_sl_id:
-                                try:
-                                    # Cancel old SL
-                                    self.ex.x.cancel_order(op.native_sl_id, op.symbol)
-                                    logging.debug(f"Cancelled old SL order {op.native_sl_id}")
-                                    
-                                    # Place new SL
-                                    new_sl_placed, _, new_sl_id = self.ex.try_native_brackets(op.symbol, op.side, op.size, tp=None, sl=new_sl)
-                                    if new_sl_placed:
-                                        op.native_sl_id = new_sl_id
-                                        logging.info(f"✅ SL updated on exchange: {new_sl:.4f} (ID: {new_sl_id})")
-                                    else:
-                                        logging.warning(f"⚠️ Failed to place new SL on exchange!")
-                                except Exception as e:
-                                    logging.error(f"❌ SL update on exchange failed: {e}")
+                            # Sync exchange SL safely (place-before-cancel, side check, rate-limit, fallback)
+                            self.sync_native_sl(op, new_sl, last_price=last, reason="trail", force=False)
                             
                             db_log("trail", op.symbol, op.side, op.size, last, op.tp, new_sl, 0.0, {"peak": op.peak_price})
                             op.sl = new_sl
@@ -5308,7 +5411,10 @@ def main():
             elapsed = time.time() - heartbeat["last_update"]
             if elapsed > watchdog_timeout:
                 logging.critical(f"🚨 WATCHDOG CRITICAL: Bot frozen for {elapsed:.0f}s! Force exiting...")
-                db_log("watchdog_force_exit", extra={"freeze_time": elapsed})
+                try:
+                    db_log("watchdog_force_exit", extra={"freeze_time": elapsed})
+                except Exception:
+                    pass
                 # Force exit - this will terminate the entire process
                 os._exit(1)  # Hard exit (will be restarted by start script)
             elif elapsed > 120:  # Warning after 2 minutes
