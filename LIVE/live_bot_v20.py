@@ -163,6 +163,8 @@ DONCHIAN_SL_MIN_PCT          = getenv_num("DONCHIAN_SL_MIN_PCT", 0.008)
 DONCHIAN_SL_MAX_PCT          = getenv_num("DONCHIAN_SL_MAX_PCT", 0.080)
 DONCHIAN_TRADE_NOTIONAL_USD  = getenv_num("DONCHIAN_TRADE_NOTIONAL_USD", 200.0)
 DONCHIAN_BTC_SYMBOL          = getenv_str("DONCHIAN_BTC_SYMBOL", "BTC/USD:USD")
+DONCHIAN_BTC_D1_REGIME_FILTER = getenv_bool("DONCHIAN_BTC_D1_REGIME_FILTER", False)
+DONCHIAN_BTC_D1_SMA_PERIOD    = getenv_int("DONCHIAN_BTC_D1_SMA_PERIOD", 50)
 FILTER_DB_LOG_THROTTLE_SEC   = getenv_int("FILTER_DB_LOG_THROTTLE_SEC", 3600)
 CAPITAL_REFRESH_INTERVAL_SEC = getenv_int("CAPITAL_REFRESH_INTERVAL_SEC", 300)
 TAKER_FEE_FALLBACK_RATE      = getenv_num("TAKER_FEE_FALLBACK_RATE", 0.0005)
@@ -1552,6 +1554,41 @@ def evaluate_btc_trend_1h(
     return None
 
 
+def completed_bars_1d(bars: List[Dict[str, float]], now_ms: Optional[int] = None) -> List[Dict[str, float]]:
+    """Keep ONLY closed D1 candles (time + 86_400_000 <= now_ms) to prevent look-ahead/repaint."""
+    if not bars:
+        return []
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    out: List[Dict[str, float]] = []
+    for b in bars:
+        ts = int(b.get("time") or 0)
+        if ts > 0 and (ts + 86_400_000) <= now_ms:
+            out.append(b)
+    return out
+
+
+def evaluate_btc_d1_regime(
+    btc_d1_bars: List[Dict[str, float]],
+    period: int = DONCHIAN_BTC_D1_SMA_PERIOD,
+    now_ms: Optional[int] = None,
+) -> Optional[str]:
+    """Determine BTC D1 regime on strictly closed D1 candles: 'buy' if close > SMA(period), 'sell' if close < SMA(period)."""
+    if period <= 0:
+        return None
+    closed = completed_bars_1d(btc_d1_bars, now_ms=now_ms)
+    if len(closed) < period:
+        return None
+    closes = [float(b["close"]) for b in closed[-period:]]
+    sma_val = sum(closes) / float(period)
+    last_close = closes[-1]
+    if last_close > sma_val:
+        return "buy"
+    if last_close < sma_val:
+        return "sell"
+    return None
+
+
 def evaluate_donchian_1h_signal(
     sym_bars: List[Dict[str, float]],
     btc_trend: Optional[str],
@@ -2666,6 +2703,30 @@ class Trader:
         except Exception as e:
             logging.debug(f"fetch_ohlcv_1h({sym}) failed: {e}")
             return list(cached[1]) if cached else []
+
+    def get_btc_d1_regime(self, now_ts: Optional[float] = None) -> Optional[str]:
+        """Fetch BTC 1d candles and evaluate D1 SMA regime with a 15-minute (900s) TTL cache."""
+        if not hasattr(self, "_btc_d1_regime_cache"):
+            self._btc_d1_regime_cache = None  # Tuple[float, Optional[str]]
+        now = time.time() if now_ts is None else float(now_ts)
+        cached = self._btc_d1_regime_cache
+        if cached is not None and (now - cached[0]) < 900.0:
+            return cached[1]
+        limit = max(int(DONCHIAN_BTC_D1_SMA_PERIOD) + 10, 65)
+        try:
+            bars = self.ex.x.fetch_ohlcv(DONCHIAN_BTC_SYMBOL, timeframe="1d", limit=limit)
+            parsed = [
+                {"time": b[0], "open": b[1], "high": b[2], "low": b[3], "close": b[4], "vol": b[5], "volume": b[5]}
+                for b in (bars or [])
+            ]
+            regime = evaluate_btc_d1_regime(
+                parsed, period=DONCHIAN_BTC_D1_SMA_PERIOD, now_ms=int(now * 1000)
+            )
+            self._btc_d1_regime_cache = (now, regime)
+            return regime
+        except Exception as e:
+            logging.debug(f"get_btc_d1_regime({DONCHIAN_BTC_SYMBOL}) failed: {e}")
+            return None
 
     def maybe_refresh_adaptive_capital(self, force: bool = False) -> Optional[float]:
         """Periodically refresh CapitalAllocator.total_capital from live account equity."""
@@ -4291,6 +4352,14 @@ class Trader:
             btc_trend = evaluate_btc_trend_1h(btc_bars)
             if btc_trend is None:
                 return
+            if DONCHIAN_BTC_D1_REGIME_FILTER:
+                btc_d1_regime = self.get_btc_d1_regime()
+                if btc_d1_regime is None or btc_d1_regime != btc_trend:
+                    logging.debug(
+                        f"⛔ DONCHIAN-1H D1 REGIME FILTER {sym}: blocked "
+                        f"(btc_1h={btc_trend}, btc_d1={btc_d1_regime})"
+                    )
+                    return
             sym_bars = btc_bars if sym == DONCHIAN_BTC_SYMBOL else self.fetch_ohlcv_1h(sym, limit=80)
             sig = evaluate_donchian_1h_signal(sym_bars, btc_trend)
             if sig is None:
